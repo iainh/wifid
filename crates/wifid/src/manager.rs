@@ -32,6 +32,9 @@ use wifid_proto::{Device, DeviceKind, DeviceState, Error, Ipv4, Ipv4Method, Netw
 
 const ASSOC_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A driver that runs SAE and the 4-way handshake itself reports the
+/// connection only once both are done, so allow for both.
+const OFFLOAD_ASSOC_TIMEOUT: Duration = Duration::from_secs(25);
 const DHCP_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 const SCAN_BACKOFF_MIN: Duration = Duration::from_secs(10);
@@ -44,7 +47,6 @@ const METRIC_WIFI: u32 = 600;
 
 pub type Reply = Result<Value, Error>;
 
-#[derive(Debug)]
 pub enum Command {
     Scan { device: Option<String> },
     Connect { ssid: String, passphrase: Option<String>, hidden: bool, device: Option<String> },
@@ -53,6 +55,26 @@ pub enum Command {
     SaveProfile { profile: Profile, passphrase: Option<String> },
     DeleteProfile { id: String },
     SetWifiEnabled { enabled: bool },
+}
+
+/// Logged at debug level, so passphrases are never printed.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret = |p: &Option<String>| if p.is_some() { "<set>" } else { "<none>" };
+        match self {
+            Command::Scan { device } => write!(f, "Scan {{ device: {device:?} }}"),
+            Command::Connect { ssid, passphrase, hidden, device } => {
+                write!(f, "Connect {{ ssid: {ssid:?}, passphrase: {}, hidden: {hidden}, device: {device:?} }}", secret(passphrase))
+            }
+            Command::Activate { profile, device } => write!(f, "Activate {{ profile: {profile:?}, device: {device:?} }}"),
+            Command::Disconnect { device } => write!(f, "Disconnect {{ device: {device:?} }}"),
+            Command::SaveProfile { profile, passphrase } => {
+                write!(f, "SaveProfile {{ profile: {:?}, passphrase: {} }}", profile.id, secret(passphrase))
+            }
+            Command::DeleteProfile { id } => write!(f, "DeleteProfile {{ id: {id:?} }}"),
+            Command::SetWifiEnabled { enabled } => write!(f, "SetWifiEnabled {{ enabled: {enabled} }}"),
+        }
+    }
 }
 
 pub enum Input {
@@ -95,6 +117,8 @@ struct Activation {
     ssid_raw: Vec<u8>,
     bss: Option<Bss>,
     rsn: Option<Rsn>,
+    /// The driver runs authentication and the key handshake (WPA3 SAE offload).
+    offload: bool,
     ptk_installed: bool,
     signal_dbm: Option<i8>,
     // IP
@@ -115,6 +139,8 @@ struct WifiLink {
     next_signal: Option<Instant>,
     /// Disconnect events we caused and should not treat as failures.
     own_disconnects: u32,
+    /// The driver can run WPA3's SAE itself.
+    sae_offload: bool,
 }
 
 struct Link {
@@ -324,6 +350,7 @@ impl Manager {
                     backoff: SCAN_BACKOFF_MIN,
                     next_signal: None,
                     own_disconnects: 0,
+                    sae_offload: false,
                 }),
                 retry_at: None,
             },
@@ -331,6 +358,7 @@ impl Manager {
         self.dirty = true;
         self.flush_addresses(ifindex).await;
         if kind == DeviceKind::Wifi {
+            self.probe_wiphy(ifindex).await;
             // A previous instance may have left the radio associated.
             if let Some(nl) = self.nl.as_mut()
                 && nl.disconnect(ifindex).await.unwrap_or(false)
@@ -347,6 +375,33 @@ impl Manager {
         }
         if kind == DeviceKind::Ethernet {
             self.carrier_changed(ifindex).await;
+        }
+    }
+
+    /// Records what the radio's driver can do.
+    async fn probe_wiphy(&mut self, ifindex: u32) {
+        let Some(nl) = self.nl.as_mut() else { return };
+        let wiphy = nl.interfaces().await.ok().and_then(|i| i.into_iter().find(|i| i.ifindex == ifindex)).map(|i| i.wiphy);
+        let sae = match wiphy {
+            Some(w) => nl.sae_offload(w).await.unwrap_or_else(|e| {
+                log::warn!("reading wiphy {w}: {e}");
+                false
+            }),
+            None => false,
+        };
+        let Some(link) = self.links.get_mut(&ifindex) else { return };
+        log::info!("{}: WPA3 {}", link.name, if sae { "available (driver runs SAE)" } else { "unavailable with this driver" });
+        if let Some(w) = link.wifi.as_mut() {
+            w.sae_offload = sae;
+        }
+    }
+
+    /// Whether wifid can join a network with this security on the link.
+    fn can_connect(&self, ifindex: u32, security: Security) -> bool {
+        match security {
+            Security::Open | Security::Wpa2Personal | Security::Wpa2Wpa3Personal => true,
+            Security::Wpa3Personal => self.links.get(&ifindex).and_then(|l| l.wifi.as_ref()).is_some_and(|w| w.sae_offload),
+            Security::Enterprise | Security::Wep | Security::Unsupported => false,
         }
     }
 
@@ -739,6 +794,7 @@ impl Manager {
             ssid_raw,
             bss: None,
             rsn: None,
+            offload: false,
             ptk_installed: false,
             signal_dbm: None,
             lease: None,
@@ -769,7 +825,7 @@ impl Manager {
         w.bss
             .iter()
             .filter(|b| ie::ssid(&b.ies).map(ie::ssid_display).as_deref() == Some(ssid))
-            .max_by_key(|b| (ie::security(b.capability, &b.ies).supported(), b.signal_mbm))
+            .max_by_key(|b| (self.can_connect(ifindex, ie::security(b.capability, &b.ies)), b.signal_mbm))
     }
 
     async fn associate(&mut self, ifindex: u32) {
@@ -782,10 +838,35 @@ impl Manager {
         let (spa, generation) = (link.mac, act.generation);
         let ssid_raw = ie::ssid(&bss.ies).map(<[u8]>::to_vec).unwrap_or_else(|| act.ssid_raw.clone());
         let security = ie::security(bss.capability, &bss.ies);
+        let passphrase = act.profile.passphrase.clone();
+        let sae_offload = link.wifi.as_ref().is_some_and(|w| w.sae_offload);
+        // SAE takes the passphrase itself; a raw 64-digit PSK cannot be used.
+        let sae_ok = passphrase.as_deref().is_some_and(|p| !(p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit())));
         let mut rsn = None;
         let mut task = None;
+        let mut sae_password = None;
+        let use_sae = matches!(security, Security::Wpa3Personal | Security::Wpa2Wpa3Personal)
+            && sae_offload
+            && sae_ok
+            && ie::rsn_for_sae(&bss.ies).is_some();
         match security {
             Security::Open => {}
+            _ if use_sae => {
+                rsn = ie::rsn_for_sae(&bss.ies);
+                sae_password = passphrase.map(String::into_bytes);
+            }
+            Security::Wpa3Personal => {
+                let reason = if passphrase.is_none() {
+                    return self.fail(ifindex, Error::SecretRequired { ssid }).await;
+                } else if !sae_offload {
+                    "this Wi-Fi driver cannot do WPA3 (SAE) yet"
+                } else if !sae_ok {
+                    "WPA3 needs the passphrase, not a 64-digit PSK"
+                } else {
+                    "the network's WPA3 settings are not supported"
+                };
+                return self.fail(ifindex, Error::NotSupported { reason: reason.into() }).await;
+            }
             Security::Wpa2Personal | Security::Wpa2Wpa3Personal => {
                 let Some(r) = ie::rsn_for_psk(&bss.ies) else {
                     return self.fail(ifindex, Error::NotSupported { reason: "the network requires management frame protection".into() }).await;
@@ -817,11 +898,14 @@ impl Manager {
             act.ssid_raw = ssid_raw.clone();
             act.bss = Some(bss);
             act.rsn = rsn.clone();
+            act.offload = sae_password.is_some();
         }
-        self.set_phase(ifindex, Phase::Associating, Some(ASSOC_TIMEOUT));
+        let timeout = if sae_password.is_some() { OFFLOAD_ASSOC_TIMEOUT } else { ASSOC_TIMEOUT };
+        self.set_phase(ifindex, Phase::Associating, Some(timeout));
         let Some(nl) = self.nl.as_mut() else { return };
-        let req = nl80211::Connect { ssid: &ssid_raw, bssid, freq, rsn: rsn.as_ref() };
-        log::info!("associating with {} on {freq} MHz", fmt_mac(&bssid));
+        let req = nl80211::Connect { ssid: &ssid_raw, bssid, freq, rsn: rsn.as_ref(), sae_password: sae_password.as_deref() };
+        let how = if sae_password.is_some() { "WPA3" } else if rsn.is_some() { "WPA2" } else { "open" };
+        log::info!("associating with {} on {freq} MHz ({how})", fmt_mac(&bssid));
         if let Err(e) = nl.connect(ifindex, &req).await {
             self.fail(ifindex, Error::ConnectionFailed { reason: format!("connect: {e}") }).await;
         }
@@ -1088,7 +1172,7 @@ impl Manager {
                 continue;
             }
             let Some(bss) = self.best_bss(ifindex, p.ssid.as_deref().unwrap_or_default()) else { continue };
-            if !ie::security(bss.capability, &bss.ies).supported() {
+            if !self.can_connect(ifindex, ie::security(bss.capability, &bss.ies)) {
                 continue;
             }
             let key = (p.priority, bss.signal_mbm);
@@ -1144,6 +1228,11 @@ impl Manager {
                 if act.phase != Phase::Associating {
                     return;
                 }
+                if status != 0 && act.offload {
+                    // The driver ran SAE and gave up: almost always the passphrase.
+                    let reason = format!("WPA3 authentication failed (status {status}); is the passphrase right?");
+                    return self.fail(ifindex, Error::AuthenticationFailed { reason }).await;
+                }
                 if status != 0 {
                     let reason = if status == u16::MAX { "association timed out".to_string() } else { format!("association rejected (status {status})") };
                     return self.fail(ifindex, Error::ConnectionFailed { reason }).await;
@@ -1152,8 +1241,16 @@ impl Manager {
                     bss.bssid = b;
                 }
                 if act.rsn.is_some() {
+                    // With offload, the driver reports the port authorized next.
                     self.set_phase(ifindex, Phase::Handshake, Some(HANDSHAKE_TIMEOUT));
                 } else {
+                    self.start_ip(ifindex).await;
+                }
+            }
+            nl80211::Event::PortAuthorized(ifindex) => {
+                let Some(act) = self.links.get(&ifindex).and_then(|l| l.act.as_ref()) else { return };
+                if act.offload && act.phase == Phase::Handshake {
+                    log::info!("handshake complete (driver)");
                     self.start_ip(ifindex).await;
                 }
             }
@@ -1308,6 +1405,11 @@ impl Manager {
                     .and_then(|a| a.signal_dbm)
                     .map(|d| quality(i32::from(d) * 100))
                     .or_else(|| bss.map(|b| quality(b.signal_mbm))),
+                security: act.filter(|a| a.bss.is_some()).map(|a| match (&a.rsn, a.offload) {
+                    (None, _) => Security::Open,
+                    (Some(_), true) => Security::Wpa3Personal,
+                    (Some(_), false) => Security::Wpa2Personal,
+                }),
                 ipv4,
                 autoconnect: l.autoconnect,
             });
@@ -1382,6 +1484,13 @@ fn spawn_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_debug_never_shows_passphrases() {
+        let c = Command::Connect { ssid: "nw".into(), passphrase: Some("hunter2hunter2".into()), hidden: false, device: None };
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("hunter2") && shown.contains("<set>"), "{shown}");
+    }
 
     #[test]
     fn signal_quality_matches_networkmanager_scale() {

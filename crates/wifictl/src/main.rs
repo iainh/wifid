@@ -17,6 +17,9 @@ usage: wifictl [--socket PATH] COMMAND
   profiles                   saved profiles
   forget PROFILE             delete a profile
   radio on|off               enable or disable Wi-Fi
+  wait-online [--timeout SECS] [--interface DEV]...
+                             wait until a device (or every DEV given) is
+                             connected and configured; exit 1 on timeout
   monitor                    print the state as JSON on every change
   json                       print the state as JSON";
 
@@ -141,10 +144,52 @@ fn run(c: &mut Client, args: &[String]) -> Result<(), CallError> {
             println!("{}", v["state"]);
             std::io::stdout().flush().is_ok()
         })?,
+        "wait-online" => {
+            let mut timeout = 30u64;
+            let mut wanted: Vec<String> = Vec::new();
+            let mut i = 1;
+            while let Some(a) = arg(i) {
+                let v = arg(i + 1).ok_or_else(usage)?;
+                match a {
+                    "--timeout" => timeout = v.parse().map_err(|_| usage())?,
+                    "--interface" => wanted.push(v.to_string()),
+                    _ => return Err(usage()),
+                }
+                i += 2;
+            }
+            if timeout > 0 {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(timeout));
+                    eprintln!("wifictl: not online after {timeout}s");
+                    std::process::exit(1);
+                });
+            }
+            let mut online = None;
+            c.call_more("io.wifid.Monitor", Value::Null, |v| {
+                let Ok(s) = serde_json::from_value::<State>(v["state"].clone()) else { return true };
+                online = online_devices(&s, &wanted);
+                online.is_none()
+            })?;
+            match online {
+                Some(names) => println!("online: {}", names.join(", ")),
+                None => return Err(CallError::Io(std::io::Error::other("wifid stopped before the network came up"))),
+            }
+        }
         "json" => println!("{}", serde_json::to_string_pretty(&state(c)?).unwrap()),
         _ => return Err(usage()),
     }
     Ok(())
+}
+
+/// The devices that make the system online: every wanted device once all
+/// are connected, or the connected ones when none are named.
+fn online_devices(s: &State, wanted: &[String]) -> Option<Vec<String>> {
+    let connected: Vec<String> = s.devices.iter().filter(|d| d.state == DeviceState::Connected).map(|d| d.name.clone()).collect();
+    if wanted.is_empty() {
+        (!connected.is_empty()).then_some(connected)
+    } else {
+        wanted.iter().all(|w| connected.contains(w)).then(|| wanted.to_vec())
+    }
 }
 
 fn state_name(s: DeviceState) -> String {
@@ -162,7 +207,11 @@ fn print_status(s: &State) {
             line += &format!(" {p}");
         }
         if let Some(sig) = d.signal {
-            line += &format!(" ({sig}%)");
+            line += &format!(" ({sig}%");
+            if let Some(sec) = d.security {
+                line += &format!(", {}", security_name(sec));
+            }
+            line += ")";
         }
         if let Some(ip) = &d.ipv4 {
             line += &format!("  {}", ip.addresses.join(" "));
@@ -204,28 +253,39 @@ fn print_networks(s: &State, device: Option<&str>) {
     }
 }
 
-/// Reads a line from the terminal with echo off.
+/// Reads a line from the terminal with echo off. Refuses to read at all
+/// when echo cannot be turned off, such as from a background process
+/// group, so a passphrase never appears on screen.
 fn read_secret(prompt: &str) -> Result<String, CallError> {
-    eprint!("{prompt}");
     let fd = 0;
-    // SAFETY: termios calls on stdin with a valid struct.
+    let refuse = || {
+        CallError::Io(std::io::Error::other(
+            "cannot hide the passphrase on this terminal (is wifictl running in the background?); pass -p instead",
+        ))
+    };
+    // SAFETY: termios and process-group queries on stdin with valid structs.
     let saved = unsafe {
+        if libc::tcgetpgrp(fd) != libc::getpgrp() {
+            return Err(refuse());
+        }
         let mut t: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(fd, &mut t) != 0 {
-            None
-        } else {
-            let saved = t;
-            t.c_lflag &= !libc::ECHO;
-            libc::tcsetattr(fd, libc::TCSANOW, &t);
-            Some(saved)
+            return Err(refuse());
         }
+        let saved = t;
+        t.c_lflag &= !libc::ECHO;
+        let mut check: libc::termios = std::mem::zeroed();
+        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 || libc::tcgetattr(fd, &mut check) != 0 || check.c_lflag & libc::ECHO != 0 {
+            libc::tcsetattr(fd, libc::TCSANOW, &saved);
+            return Err(refuse());
+        }
+        saved
     };
+    eprint!("{prompt}");
     let mut line = String::new();
     let r = std::io::stdin().lock().read_line(&mut line);
-    if let Some(t) = saved {
-        // SAFETY: restoring the attributes read above.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
-    }
+    // SAFETY: restoring the attributes read above.
+    unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
     eprintln!();
     r?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())

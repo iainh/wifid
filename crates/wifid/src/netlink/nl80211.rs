@@ -4,6 +4,7 @@ use super::genl::{self, genlmsghdr};
 use super::{Msg, MsgBuilder, NLM_F_DUMP, NlSocket, attrs, get_mac, get_str, get_u16, get_u32};
 use std::io;
 
+const CMD_GET_WIPHY: u8 = 1;
 const CMD_GET_INTERFACE: u8 = 5;
 const CMD_NEW_INTERFACE: u8 = 7;
 const CMD_DEL_INTERFACE: u8 = 8;
@@ -17,6 +18,7 @@ const CMD_SCAN_ABORTED: u8 = 35;
 const CMD_CONNECT: u8 = 46;
 const CMD_ROAM: u8 = 47;
 const CMD_DISCONNECT: u8 = 48;
+const CMD_PORT_AUTHORIZED: u8 = 125;
 
 const ATTR_WIPHY: u16 = 1;
 const ATTR_IFINDEX: u16 = 3;
@@ -46,6 +48,10 @@ const ATTR_CIPHER_SUITES_PAIRWISE: u16 = 73;
 const ATTR_CIPHER_SUITE_GROUP: u16 = 74;
 const ATTR_WPA_VERSIONS: u16 = 75;
 const ATTR_AKM_SUITES: u16 = 76;
+const ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
+const ATTR_EXT_FEATURES: u16 = 217;
+const ATTR_SAE_PASSWORD: u16 = 277;
+const ATTR_USE_MFP: u16 = 66;
 
 const BSS_BSSID: u16 = 1;
 const BSS_FREQUENCY: u16 = 2;
@@ -61,6 +67,11 @@ const IFTYPE_STATION: u32 = 2;
 const KEYTYPE_GROUP: u32 = 0;
 const KEYTYPE_PAIRWISE: u32 = 1;
 const WPA_VERSION_2: u32 = 2;
+const WPA_VERSION_3: u32 = 4;
+const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
+const AUTHTYPE_SAE: u32 = 4;
+const MFP_REQUIRED: u32 = 1;
+const EXT_FEATURE_SAE_OFFLOAD: usize = 38;
 
 #[derive(Debug, Clone)]
 pub struct Iface {
@@ -93,15 +104,19 @@ pub enum Event {
     Connect { ifindex: u32, bssid: Option<[u8; 6]>, status: u16 },
     Roam { ifindex: u32, bssid: Option<[u8; 6]> },
     Disconnect { ifindex: u32, reason: u16, by_ap: bool },
+    /// A driver that runs the key handshake itself finished it.
+    PortAuthorized(u32),
 }
 
-/// Ciphers and AKM for an RSN (WPA2) connection.
+/// Ciphers and AKM for an RSN (WPA2 or WPA3) connection.
 #[derive(Debug, Clone)]
 pub struct Rsn {
     pub ie: Vec<u8>,
     pub group: u32,
     pub pairwise: u32,
     pub akm: u32,
+    /// Require protected management frames.
+    pub mfp: bool,
 }
 
 pub struct Connect<'a> {
@@ -109,6 +124,8 @@ pub struct Connect<'a> {
     pub bssid: [u8; 6],
     pub freq: u32,
     pub rsn: Option<&'a Rsn>,
+    /// Hands the passphrase to a driver that runs SAE (WPA3) itself.
+    pub sae_password: Option<&'a [u8]>,
 }
 
 pub struct Key<'a> {
@@ -180,6 +197,7 @@ pub fn parse_event(family: u16, m: &Msg) -> Option<Event> {
             Event::Connect { ifindex: ifindex()?, bssid: mac(), status }
         }
         CMD_ROAM => Event::Roam { ifindex: ifindex()?, bssid: mac() },
+        CMD_PORT_AUTHORIZED => Event::PortAuthorized(ifindex()?),
         CMD_DISCONNECT => Event::Disconnect {
             ifindex: ifindex()?,
             reason: attrs(a).find(|(t, _)| *t == ATTR_REASON_CODE).and_then(|(_, d)| get_u16(d)).unwrap_or(0),
@@ -187,6 +205,37 @@ pub fn parse_event(family: u16, m: &Msg) -> Option<Event> {
         },
         _ => return None,
     })
+}
+
+fn connect_msg(family: u16, ifindex: u32, c: &Connect<'_>) -> MsgBuilder {
+    let mut m = MsgBuilder::new(family, 0).header(&genlmsghdr(CMD_CONNECT));
+    m.u32(ATTR_IFINDEX, ifindex)
+        .attr(ATTR_SSID, c.ssid)
+        .attr(ATTR_MAC, &c.bssid)
+        .u32(ATTR_WIPHY_FREQ, c.freq)
+        .u32(ATTR_AUTH_TYPE, if c.sae_password.is_some() { AUTHTYPE_SAE } else { AUTHTYPE_OPEN_SYSTEM });
+    if let Some(pw) = c.sae_password {
+        m.attr(ATTR_SAE_PASSWORD, pw);
+    }
+    if let Some(rsn) = c.rsn {
+        if rsn.mfp {
+            m.u32(ATTR_USE_MFP, MFP_REQUIRED);
+        }
+        let version = if c.sae_password.is_some() { WPA_VERSION_3 } else { WPA_VERSION_2 };
+        m.flag(ATTR_PRIVACY)
+            .u32(ATTR_WPA_VERSIONS, version)
+            .u32(ATTR_CIPHER_SUITES_PAIRWISE, rsn.pairwise)
+            .u32(ATTR_CIPHER_SUITE_GROUP, rsn.group)
+            .u32(ATTR_AKM_SUITES, rsn.akm)
+            .attr(ATTR_IE, &rsn.ie)
+            // Keep the port closed to everything but EAPOL until we authorize it.
+            .flag(ATTR_CONTROL_PORT);
+    }
+    m
+}
+
+fn ext_feature(bits: &[u8], n: usize) -> bool {
+    bits.get(n / 8).is_some_and(|b| b >> (n % 8) & 1 == 1)
 }
 
 pub struct Nl80211 {
@@ -218,6 +267,19 @@ impl Nl80211 {
         Ok(self.sock.request(m).await?.iter().filter_map(|m| parse_iface(m.payload.get(4..)?)).collect())
     }
 
+    /// Whether the wiphy's driver runs SAE itself when given the password
+    /// (NL80211_EXT_FEATURE_SAE_OFFLOAD), as FullMAC chips such as brcmfmac do.
+    pub async fn sae_offload(&mut self, wiphy: u32) -> io::Result<bool> {
+        let mut m = self.msg(CMD_GET_WIPHY, NLM_F_DUMP);
+        m.u32(ATTR_WIPHY, wiphy).flag(ATTR_SPLIT_WIPHY_DUMP);
+        let replies = self.sock.request(m).await?;
+        Ok(replies.iter().any(|r| {
+            let Some(a) = r.payload.get(4..) else { return false };
+            let this = attrs(a).find(|(t, _)| *t == ATTR_WIPHY).and_then(|(_, d)| get_u32(d)) == Some(wiphy);
+            this && attrs(a).any(|(t, d)| t == ATTR_EXT_FEATURES && ext_feature(d, EXT_FEATURE_SAE_OFFLOAD))
+        }))
+    }
+
     /// Starts a scan. Results arrive as Event::ScanDone. Probes the wildcard
     /// SSID plus any given hidden SSIDs.
     pub async fn trigger_scan(&mut self, ifindex: u32, ssids: &[&[u8]]) -> io::Result<()> {
@@ -237,23 +299,7 @@ impl Nl80211 {
     }
 
     pub async fn connect(&mut self, ifindex: u32, c: &Connect<'_>) -> io::Result<()> {
-        let mut m = self.msg(CMD_CONNECT, 0);
-        m.u32(ATTR_IFINDEX, ifindex)
-            .attr(ATTR_SSID, c.ssid)
-            .attr(ATTR_MAC, &c.bssid)
-            .u32(ATTR_WIPHY_FREQ, c.freq)
-            .u32(ATTR_AUTH_TYPE, 0);
-        if let Some(rsn) = c.rsn {
-            m.flag(ATTR_PRIVACY)
-                .u32(ATTR_WPA_VERSIONS, WPA_VERSION_2)
-                .u32(ATTR_CIPHER_SUITES_PAIRWISE, rsn.pairwise)
-                .u32(ATTR_CIPHER_SUITE_GROUP, rsn.group)
-                .u32(ATTR_AKM_SUITES, rsn.akm)
-                .attr(ATTR_IE, &rsn.ie)
-                // Keep the port closed to everything but EAPOL until we authorize it.
-                .flag(ATTR_CONTROL_PORT);
-        }
-        self.sock.request(m).await.map(drop)
+        self.sock.request(connect_msg(self.family, ifindex, c)).await.map(drop)
     }
 
     /// Leaves the current network. Returns false when there was none, in
@@ -300,5 +346,44 @@ impl Nl80211 {
             let info = attrs(r.payload.get(4..)?).find(|(t, _)| *t == ATTR_STA_INFO)?.1;
             attrs(info).find(|(t, _)| *t == STA_INFO_SIGNAL).and_then(|(_, d)| d.first().map(|&b| b as i8))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::{get_u32, parse_msgs};
+    use std::collections::HashMap;
+
+    fn attrs_of(c: &Connect) -> HashMap<u16, Vec<u8>> {
+        let mut m = connect_msg(30, 7, c);
+        let bytes = m.finish(1).to_vec();
+        let msg = &parse_msgs(&bytes)[0];
+        assert_eq!(msg.payload[0], CMD_CONNECT);
+        attrs(&msg.payload[4..]).map(|(t, d)| (t, d.to_vec())).collect()
+    }
+
+    #[test]
+    fn wpa3_connect_hands_the_driver_sae_and_requires_mfp() {
+        let rsn = Rsn { ie: vec![48, 2, 1, 0], group: 0x000f_ac04, pairwise: 0x000f_ac04, akm: 0x000f_ac08, mfp: true };
+        let c = Connect { ssid: b"nw", bssid: [2, 0, 0, 0, 0, 1], freq: 5180, rsn: Some(&rsn), sae_password: Some(b"pass word") };
+        let a = attrs_of(&c);
+        assert_eq!(get_u32(&a[&ATTR_AUTH_TYPE]), Some(AUTHTYPE_SAE));
+        assert_eq!(a[&ATTR_SAE_PASSWORD], b"pass word");
+        assert_eq!(get_u32(&a[&ATTR_WPA_VERSIONS]), Some(WPA_VERSION_3));
+        assert_eq!(get_u32(&a[&ATTR_AKM_SUITES]), Some(0x000f_ac08));
+        assert_eq!(get_u32(&a[&ATTR_USE_MFP]), Some(MFP_REQUIRED));
+        assert_eq!(a[&ATTR_IE], rsn.ie);
+        assert!(a.contains_key(&ATTR_CONTROL_PORT) && a.contains_key(&ATTR_PRIVACY));
+    }
+
+    #[test]
+    fn wpa2_connect_sends_no_password_or_mfp() {
+        let rsn = Rsn { ie: vec![48, 2, 1, 0], group: 0x000f_ac04, pairwise: 0x000f_ac04, akm: 0x000f_ac02, mfp: false };
+        let c = Connect { ssid: b"nw", bssid: [2, 0, 0, 0, 0, 1], freq: 2412, rsn: Some(&rsn), sae_password: None };
+        let a = attrs_of(&c);
+        assert_eq!(get_u32(&a[&ATTR_AUTH_TYPE]), Some(AUTHTYPE_OPEN_SYSTEM));
+        assert_eq!(get_u32(&a[&ATTR_WPA_VERSIONS]), Some(WPA_VERSION_2));
+        assert!(!a.contains_key(&ATTR_SAE_PASSWORD) && !a.contains_key(&ATTR_USE_MFP));
     }
 }

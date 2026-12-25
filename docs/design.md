@@ -14,12 +14,20 @@ In scope today:
 - Wi-Fi station: nl80211 scanning (including hidden SSIDs), open and
   WPA2-PSK/CCMP networks (the 4-way and group handshakes are built in),
   autoconnect by priority and signal, roaming notifications, rfkill.
+- WPA3-Personal on drivers that run SAE themselves (FullMAC chips such as
+  brcmfmac, which advertise `SAE_OFFLOAD`). wifid hands the passphrase to
+  the driver with protected management frames required, and waits for
+  the driver to report the port authorized. On mixed WPA2/WPA3 networks
+  wifid uses WPA3 when the driver supports it, and never falls back to
+  WPA2 on its own after a WPA3 failure.
+- `wifictl wait-online` and `wifid-wait-online.service` for
+  `network-online.target`.
 - Profiles stored as TOML, one file per network, readable only by root.
 - A Varlink API that both `wifictl` and the future GUI use.
 
-Planned, in rough order: WPA3-SAE and management frame protection (PMF),
-IPv6 (SLAAC through the kernel plus DHCPv6), `wifid-wait-online`,
-802.1X/EAP-PEAP. Out of scope: VPNs, bridges, bonds, VLANs, modems, and
+Planned, in rough order: WPA3 on SoftMAC (mac80211) drivers such as
+Intel, MediaTek, and Atheros, which needs SAE and PMF key handling in
+wifid itself; IPv6 (SLAAC through the kernel plus DHCPv6); 802.1X/EAP-PEAP. Out of scope: VPNs, bridges, bonds, VLANs, modems, and
 hotspot mode. Use systemd-networkd or dedicated tools for those.
 
 ## How the daemon works
@@ -65,6 +73,18 @@ hotspot mode. Use systemd-networkd or dedicated tools for those.
   priorities. `WIFID_LOG=debug` turns on debug output.
 - The unit runs with only `CAP_NET_ADMIN` and `CAP_NET_RAW` and a strict
   sandbox (`systemd-analyze security` exposure 3.1).
+
+## Waiting for the network at boot
+
+`wifid-wait-online.service` runs `wifictl wait-online --timeout 30`
+before `network-online.target`. The command follows the Monitor stream
+and exits 0 as soon as any device is `connected`, which wifid reports only
+once addresses and routes are in place. `--interface DEV` (repeatable)
+waits for those devices instead. It exits 1 after the timeout or if wifid
+stops; like NetworkManager's equivalent, that delays units ordered after
+`network-online.target` but does not fail the boot. Enable it with
+`systemctl enable wifid-wait-online.service`; only units that want
+`network-online.target` wait on it.
 
 ## The client boundary
 

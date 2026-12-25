@@ -1,0 +1,20 @@
+[Unit]
+Description=Wait for wifid to bring the network online
+Documentation=file:///usr/share/doc/wifid/design.md
+Requires=wifid.service
+After=wifid.service
+Before=network-online.target
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+# Connected means addressed and routed: wifid reports it after DHCP or
+# static configuration completes. Add --interface DEV to wait for specific
+# devices. Exits 1 after the timeout, which does not fail the boot.
+ExecStart=/usr/bin/wifictl wait-online --timeout 30
+RemainAfterExit=yes
+
+[Install]
+WantedBy=network-online.target

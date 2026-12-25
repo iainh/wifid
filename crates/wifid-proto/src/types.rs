@@ -35,11 +35,6 @@ pub enum Security {
 }
 
 impl Security {
-    /// Whether wifid can connect to this kind of network today.
-    pub fn supported(self) -> bool {
-        matches!(self, Security::Open | Security::Wpa2Personal | Security::Wpa2Wpa3Personal)
-    }
-
     pub fn needs_passphrase(self) -> bool {
         !matches!(self, Security::Open)
     }
@@ -89,6 +84,8 @@ pub struct Device {
     pub frequency: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Security>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<Ipv4>,
     pub autoconnect: bool,

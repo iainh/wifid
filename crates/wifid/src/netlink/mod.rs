@@ -91,7 +91,7 @@ impl MsgBuilder {
         self
     }
 
-    fn finish(&mut self, seq: u32) -> &[u8] {
+    pub(crate) fn finish(&mut self, seq: u32) -> &[u8] {
         let len = self.buf.len() as u32;
         self.buf[0..4].copy_from_slice(&len.to_ne_bytes());
         self.buf[8..12].copy_from_slice(&seq.to_ne_bytes());

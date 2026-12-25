@@ -41,4 +41,4 @@ DeviceAllow=/dev/rfkill rw
 
 [Install]
 WantedBy=multi-user.target
-Also=wifid.socket
+Also=wifid.socket wifid-wait-online.service

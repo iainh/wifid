@@ -35,6 +35,9 @@ type Device (
   bssid: ?string,
   frequency: ?int,
   signal: ?int,
+  # Wi-Fi only: the security the current connection uses, which on a
+  # mixed WPA2/WPA3 network is the one wifid chose.
+  security: ?(open, wpa2_personal, wpa3_personal, wpa2_wpa3_personal, enterprise, wep, unsupported),
   ipv4: ?Ipv4,
   # False after Disconnect until the next Connect or Activate on this device.
   autoconnect: bool

@@ -32,6 +32,7 @@ pub const Device = struct {
     bssid: ?[]const u8 = null,
     frequency: ?u32 = null,
     signal: ?u8 = null,
+    security: ?Security = null,
     ipv4: ?Ipv4 = null,
     autoconnect: bool,
 };

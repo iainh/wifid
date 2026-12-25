@@ -14,6 +14,8 @@ pub const AKM_PSK_SHA256: u32 = 0x000f_ac06;
 pub const AKM_SAE: u32 = 0x000f_ac08;
 pub const AKM_FT_SAE: u32 = 0x000f_ac09;
 const CAP_PRIVACY: u16 = 0x0010;
+const RSN_CAP_MFPR: u16 = 0x0040;
+const RSN_CAP_MFPC: u16 = 0x0080;
 const EID_SSID: u8 = 0;
 const EID_RSN: u8 = 48;
 const EID_VENDOR: u8 = 221;
@@ -52,6 +54,8 @@ pub struct RsnInfo {
     pub pairwise: Vec<u32>,
     pub akms: Vec<u32>,
     pub capabilities: u16,
+    /// Group management cipher; None means the default, BIP-CMAC-128.
+    pub group_mgmt: Option<u32>,
 }
 
 fn suite(d: &[u8]) -> Option<u32> {
@@ -62,7 +66,7 @@ pub fn parse_rsn(d: &[u8]) -> Option<RsnInfo> {
     if d.len() < 2 || u16::from_le_bytes([d[0], d[1]]) != 1 {
         return None;
     }
-    let mut r = RsnInfo { group: CIPHER_CCMP, pairwise: vec![CIPHER_CCMP], akms: vec![AKM_8021X], capabilities: 0 };
+    let mut r = RsnInfo { group: CIPHER_CCMP, pairwise: vec![CIPHER_CCMP], akms: vec![AKM_8021X], capabilities: 0, group_mgmt: None };
     let mut p = &d[2..];
     if p.len() < 4 {
         return Some(r);
@@ -83,8 +87,14 @@ pub fn parse_rsn(d: &[u8]) -> Option<RsnInfo> {
         return Some(r);
     }
     r.akms = list(&mut p)?;
+    if p.len() < 2 {
+        return Some(r);
+    }
+    r.capabilities = u16::from_le_bytes([p[0], p[1]]);
+    p = &p[2..];
     if p.len() >= 2 {
-        r.capabilities = u16::from_le_bytes([p[0], p[1]]);
+        let pmkids = u16::from_le_bytes([p[0], p[1]]) as usize;
+        r.group_mgmt = p.get(2 + pmkids * 16..).and_then(suite);
     }
     Some(r)
 }
@@ -130,7 +140,7 @@ pub fn rsn_for_psk(ies: &[u8]) -> Option<Rsn> {
         return None;
     }
     // Management frame protection required: we do not install an IGTK yet.
-    if ap.capabilities & 0x0040 != 0 {
+    if ap.capabilities & RSN_CAP_MFPR != 0 {
         return None;
     }
     let mut ie = vec![EID_RSN, 20, 1, 0];
@@ -140,7 +150,36 @@ pub fn rsn_for_psk(ies: &[u8]) -> Option<Rsn> {
     ie.extend_from_slice(&[1, 0]);
     ie.extend_from_slice(&AKM_PSK.to_be_bytes());
     ie.extend_from_slice(&[0, 0]);
-    Some(Rsn { ie, group: ap.group, pairwise: CIPHER_CCMP, akm: AKM_PSK })
+    Some(Rsn { ie, group: ap.group, pairwise: CIPHER_CCMP, akm: AKM_PSK, mfp: false })
+}
+
+/// Builds the RSN element for a WPA3-Personal (SAE) connection, with
+/// management frame protection required as WPA3 demands. None when the AP
+/// offers no SAE with CCMP.
+pub fn rsn_for_sae(ies: &[u8]) -> Option<Rsn> {
+    let ap = rsn_info(ies)?;
+    if !ap.akms.contains(&AKM_SAE) || !ap.pairwise.contains(&CIPHER_CCMP) || ap.group != CIPHER_CCMP {
+        return None;
+    }
+    // SAE without protected management frames is not WPA3; the AP must at
+    // least be capable of them.
+    if ap.capabilities & RSN_CAP_MFPC == 0 {
+        return None;
+    }
+    let mut ie = vec![EID_RSN, 0, 1, 0];
+    ie.extend_from_slice(&ap.group.to_be_bytes());
+    ie.extend_from_slice(&[1, 0]);
+    ie.extend_from_slice(&CIPHER_CCMP.to_be_bytes());
+    ie.extend_from_slice(&[1, 0]);
+    ie.extend_from_slice(&AKM_SAE.to_be_bytes());
+    ie.extend_from_slice(&(RSN_CAP_MFPC | RSN_CAP_MFPR).to_le_bytes());
+    if let Some(gm) = ap.group_mgmt {
+        // No PMKIDs, then the AP's group management cipher.
+        ie.extend_from_slice(&[0, 0]);
+        ie.extend_from_slice(&gm.to_be_bytes());
+    }
+    ie[1] = (ie.len() - 2) as u8;
+    Some(Rsn { ie, group: ap.group, pairwise: CIPHER_CCMP, akm: AKM_SAE, mfp: true })
 }
 
 #[cfg(test)]
@@ -163,6 +202,30 @@ mod tests {
         assert_eq!(rsn.akm, AKM_PSK);
         assert_eq!(rsn.ie.len(), 22);
         assert_eq!(parse_rsn(&rsn.ie[2..]).unwrap().akms, vec![AKM_PSK]);
+        assert!(!rsn.mfp);
+
+        let sae = rsn_for_sae(&ies).unwrap();
+        assert!(sae.mfp);
+        let own = parse_rsn(&sae.ie[2..]).unwrap();
+        assert_eq!((own.akms, own.pairwise, own.capabilities, own.group_mgmt), (vec![AKM_SAE], vec![CIPHER_CCMP], 0x00c0, None));
+        assert_eq!(sae.ie[1] as usize, sae.ie.len() - 2);
+    }
+
+    #[test]
+    fn sae_element_carries_the_aps_group_management_cipher() {
+        // SAE-only, MFP required, one PMKID, BIP-GMAC-256 (00-0F-AC:12).
+        let mut rsn = vec![48, 0, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0, 1, 0];
+        rsn.extend_from_slice(&[0x55; 16]);
+        rsn.extend_from_slice(&[0, 0x0f, 0xac, 12]);
+        rsn[1] = (rsn.len() - 2) as u8;
+        assert_eq!(rsn_info(&rsn).unwrap().group_mgmt, Some(0x000f_ac0c));
+        let own = rsn_for_sae(&rsn).unwrap();
+        let parsed = parse_rsn(&own.ie[2..]).unwrap();
+        assert_eq!(parsed.group_mgmt, Some(0x000f_ac0c));
+        assert_eq!(own.ie[1] as usize, own.ie.len() - 2);
+        // Without MFP capability the AP is not offering WPA3.
+        rsn[20] = 0;
+        assert!(rsn_for_sae(&rsn).is_none());
     }
 
     #[test]

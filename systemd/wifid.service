@@ -1,0 +1,44 @@
+[Unit]
+Description=wifid network manager
+Documentation=file:///usr/share/doc/wifid/design.md
+Wants=network.target systemd-resolved.service
+Before=network.target
+After=systemd-udevd.service dbus.service
+# wifid owns the links it manages; these would fight over them.
+Conflicts=NetworkManager.service iwd.service wpa_supplicant.service systemd-networkd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/wifid
+Restart=on-failure
+RestartSec=1s
+WatchdogSec=30s
+StateDirectory=wifid
+StateDirectoryMode=0700
+RuntimeDirectory=wifid
+RuntimeDirectoryPreserve=yes
+ConfigurationDirectory=wifid
+
+# Least privilege: netlink and packet sockets need these two capabilities.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+DeviceAllow=/dev/rfkill rw
+
+[Install]
+WantedBy=multi-user.target
+Also=wifid.socket

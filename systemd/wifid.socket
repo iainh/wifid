@@ -1,0 +1,12 @@
+[Unit]
+Description=wifid Varlink socket
+
+[Socket]
+ListenStream=/run/wifid/io.wifid
+SocketMode=0666
+DirectoryMode=0755
+# Clients that connect while wifid is starting or restarting just wait.
+Service=wifid.service
+
+[Install]
+WantedBy=sockets.target

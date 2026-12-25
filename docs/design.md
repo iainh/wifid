@@ -1,0 +1,134 @@
+# wifid design
+
+wifid replaces NetworkManager for the common case: Ethernet with DHCP or a
+static address, and WPA2-Personal or open Wi-Fi, on systemd machines. It is
+one small daemon with no runtime dependencies besides the kernel and
+systemd-resolved. It does not use wpa_supplicant, iwd, or a DHCP client.
+
+## Scope
+
+In scope today:
+
+- Ethernet: carrier detection, DHCPv4 (with INIT-REBOOT, renew, rebind) or
+  static IPv4, default route, DNS through systemd-resolved.
+- Wi-Fi station: nl80211 scanning (including hidden SSIDs), open and
+  WPA2-PSK/CCMP networks (the 4-way and group handshakes are built in),
+  autoconnect by priority and signal, roaming notifications, rfkill.
+- Profiles stored as TOML, one file per network, readable only by root.
+- A Varlink API that both `wifictl` and the future GUI use.
+
+Planned, in rough order: WPA3-SAE and management frame protection (PMF),
+IPv6 (SLAAC through the kernel plus DHCPv6), `wifid-wait-online`,
+802.1X/EAP-PEAP. Out of scope: VPNs, bridges, bonds, VLANs, modems, and
+hotspot mode. Use systemd-networkd or dedicated tools for those.
+
+## How the daemon works
+
+```
+ rtnetlink ─┐                 ┌─► DHCP task (per link) ──┐
+ nl80211   ─┼─► Manager task ─┼─► supplicant task ───────┼─► back to Manager
+ rfkill    ─┤   (owns state)  └─► rtnl / nl80211 calls   │
+ IPC cmds  ─┘        │                                   │
+                     └─► watch channel ─► GetState / Monitor clients
+```
+
+- **One owner.** The manager is a single task that processes one input at
+  a time. Kernel events, IPC commands, and reports from per-link tasks all
+  arrive on one channel, so device state has no locks and no races.
+- **Generations.** Each activation has a generation number. Reports from
+  a DHCP or supplicant task that belongs to an older activation are
+  dropped, so a slow task cannot corrupt a newer connection.
+- **Deadlines.** Every activation phase (scan, associate, handshake, DHCP)
+  has a deadline; missing it fails the activation with a specific reason.
+  Repeated autoconnect failures block a profile for five minutes, and a
+  failed explicit connect is never retried behind the user's back.
+- **The kernel holds state that must outlive us.** DHCP addresses carry
+  the lease lifetime, so the kernel removes them if wifid dies. On start,
+  wifid flushes stale addresses and disconnects stale associations.
+- **Readers never touch the manager.** The manager publishes an immutable
+  snapshot after each input. `GetState` and `Monitor` read it directly, so
+  a slow GUI cannot stall networking.
+
+## systemd integration
+
+- `Type=notify` with `READY=1`, `STATUS=` (shown by `systemctl status`),
+  and the watchdog. wifid pings it from the manager loop, so a stalled
+  manager gets the service restarted.
+- Socket activation: `wifid.socket` owns `/run/wifid/io.wifid`, so clients
+  that connect during a restart wait instead of failing.
+- DNS goes to systemd-resolved per link over D-Bus (`SetLinkDNS`,
+  `SetLinkDomains`, `SetLinkDefaultRoute`, and `RevertLink` on teardown).
+- wifid refuses to start while NetworkManager, iwd, wpa_supplicant, or
+  systemd-networkd runs, since it would tear down their links. `--force`
+  overrides this; the tests use it inside a private network namespace.
+- Logs go to stderr with `<N>` priority prefixes, which journald maps to
+  priorities. `WIFID_LOG=debug` turns on debug output.
+- The unit runs with only `CAP_NET_ADMIN` and `CAP_NET_RAW` and a strict
+  sandbox (`systemd-analyze security` exposure 3.1).
+
+## The client boundary
+
+The GUI is a plain client of the same API that `wifictl` uses. It never
+reads profile files, never talks to the kernel, and needs no privileges.
+
+**Transport.** Varlink: a Unix stream socket at `/run/wifid/io.wifid`
+carrying JSON messages, each ended by a NUL byte. Varlink was chosen over
+D-Bus because a client needs only a socket and a JSON parser, which Zig's
+standard library already provides. systemd's own `varlinkctl` can call and
+introspect it, for example
+`varlinkctl introspect unix:/run/wifid/io.wifid io.wifid`.
+
+**Contract.** [`proto/io.wifid.varlink`](../proto/io.wifid.varlink) is the
+source of truth. The Rust types in `wifid-proto` and the Zig types in
+[`clients/zig/wifid.zig`](../clients/zig/wifid.zig) mirror it. Clients
+ignore unknown fields, so adding a field is never a breaking change;
+removing or renaming one is.
+
+**State down, intents up.** The API has two halves:
+
+- `Monitor` (with `"more": true`) streams the complete `State` once
+  immediately, then after every change, at most every 100 ms. The GUI
+  renders whatever the latest `State` says and keeps no model of its own.
+  A full snapshot is a few kilobytes, so diffs aren't worth the
+  complexity.
+- Commands (`Connect`, `Activate`, `Disconnect`, `Scan`, `SaveProfile`,
+  `DeleteProfile`, `SetWifiEnabled`) run on a second connection. They
+  return when the outcome is known, such as connected or failed, with
+  typed errors. The GUI can await a command for a spinner while the
+  monitor stream shows the same progress (`connecting`,
+  `authenticating`, `configuring`).
+
+**Secrets.** wifid never returns passphrases; profiles report only
+`hasSecret`. When `Connect` needs one, it fails with `SecretRequired`. The
+GUI prompts the user and calls `Connect` again with the passphrase. No
+secret agent or callback into the GUI is needed.
+
+**Authorization.** Any local user may read state. Commands need root or
+membership in `admin_group` from `/etc/wifid/wifid.toml` (default
+`wheel`); wifid checks the caller's `SO_PEERCRED` and supplementary
+groups on every call. Others get `PermissionDenied`, which the GUI shows
+as a read-only view. polkit support can be added later behind the same
+error without changing clients.
+
+**Suggested GUI structure (Zig + wstk).**
+
+```
+ UI thread (wstk)            network thread
+ ───────────────             ──────────────
+ render(latest State) ◄────  Monitor loop: parse State, swap pointer, wake UI
+ on click ─────────────────► command queue ─► second Client.call(...)
+ show error / prompt  ◄────  typed error reply
+```
+
+`clients/zig/wifid.zig` is a working starting point. It connects, calls
+`GetState` or `Monitor`, and parses the state into typed structs. It
+builds with Zig 0.17.1 and has been run against the daemon.
+
+## Files
+
+| Path | Contents |
+| --- | --- |
+| `/etc/wifid/wifid.toml` | daemon settings: `admin_group`, `managed`, `unmanaged`, `send_hostname` |
+| `/var/lib/wifid/profiles/*.toml` | one profile per file, mode 0600 |
+| `/var/lib/wifid/leases.toml` | last DHCP address per profile |
+| `/run/wifid/io.wifid` | the Varlink socket |

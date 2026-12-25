@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/wifid-proto", "crates/wifid", "crates/wifictl"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+rust-version = "1.89"
+
+[workspace.dependencies]
+wifid-proto = { path = "crates/wifid-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+# The daemon runs on every boot and should stay small: optimise for size,
+# abort on panic (systemd restarts us), and strip symbols.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

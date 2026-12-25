@@ -1,0 +1,125 @@
+# wifid: a small network manager for systemd systems.
+#
+# Clients connect to /run/wifid/io.wifid (a Unix stream socket) and speak
+# Varlink: NUL-terminated JSON messages. Read-only methods are open to every
+# local user; methods that change configuration or connections need root or
+# membership in the configured admin group.
+#
+# The intended client pattern is: call Monitor with "more": true and render the
+# State it streams; call the other methods on a second connection to act.
+interface io.wifid
+
+type Ipv4 (
+  # Addresses in CIDR form, such as "192.168.1.20/24".
+  addresses: []string,
+  gateway: ?string,
+  dns: []string,
+  # Search domains.
+  domains: []string,
+  # Seconds until the DHCP lease expires; null for static configuration.
+  leaseSeconds: ?int
+)
+
+type Device (
+  name: string,
+  ifindex: int,
+  kind: (ethernet, wifi),
+  mac: string,
+  state: (unavailable, disconnected, connecting, authenticating, configuring, connected, disconnecting, failed),
+  # Why the device is failed or was last disconnected, for display.
+  reason: ?string,
+  # Profile id that is active or being activated.
+  profile: ?string,
+  # Wi-Fi only: SSID, BSSID, frequency in MHz, and signal quality 0-100 of the current network.
+  ssid: ?string,
+  bssid: ?string,
+  frequency: ?int,
+  signal: ?int,
+  ipv4: ?Ipv4,
+  # False after Disconnect until the next Connect or Activate on this device.
+  autoconnect: bool
+)
+
+type Network (
+  # Device the network was seen on.
+  device: string,
+  ssid: string,
+  security: (open, wpa2_personal, wpa3_personal, wpa2_wpa3_personal, enterprise, wep, unsupported),
+  # Quality 0-100 of the strongest access point.
+  signal: int,
+  frequency: int,
+  accessPoints: int,
+  # A profile exists for this SSID.
+  known: bool,
+  connected: bool
+)
+
+type Profile (
+  # Unique name. Defaults to the SSID for Wi-Fi and "Wired" for Ethernet.
+  id: string,
+  kind: (ethernet, wifi),
+  ssid: ?string,
+  security: ?(open, wpa2_personal, wpa3_personal, wpa2_wpa3_personal, enterprise, wep, unsupported),
+  hidden: bool,
+  autoconnect: bool,
+  # Higher wins when several known networks are in range.
+  priority: int,
+  # Restrict the profile to one interface name.
+  interface: ?string,
+  ipv4Method: (dhcp, static, disabled),
+  # Static configuration; ignored for dhcp except dns and domains, which
+  # replace what the DHCP server offers when non-empty.
+  addresses: []string,
+  gateway: ?string,
+  dns: []string,
+  domains: []string,
+  # True when a passphrase is stored. Secrets are never returned.
+  hasSecret: bool
+)
+
+type State (
+  wifiEnabled: bool,
+  devices: []Device,
+  networks: []Network,
+  profiles: []Profile
+)
+
+# The full current state.
+method GetState() -> (state: State)
+
+# Streams the full state: once immediately, then each time it changes, coalesced
+# to at most one reply every 100 ms. Requires "more": true.
+method Monitor() -> (state: State)
+
+# Scans on one Wi-Fi device, or all of them, and returns when the results are in.
+method Scan(device: ?string) -> ()
+
+# Connects to a Wi-Fi network by SSID, creating or updating its profile.
+# Returns when the device is connected, or fails with an error.
+method Connect(ssid: string, passphrase: ?string, hidden: ?bool, device: ?string) -> (profile: string)
+
+# Activates a saved profile. Returns when connected, or fails with an error.
+method Activate(profile: string, device: ?string) -> ()
+
+# Disconnects a device and stops it autoconnecting until the next Connect or Activate.
+method Disconnect(device: string) -> ()
+
+# Creates or replaces a profile. A null passphrase keeps the stored one.
+method SaveProfile(profile: Profile, passphrase: ?string) -> ()
+
+method DeleteProfile(id: string) -> ()
+
+# Soft-blocks or unblocks every Wi-Fi radio through rfkill.
+method SetWifiEnabled(enabled: bool) -> ()
+
+error NoSuchDevice (device: string)
+error NoSuchProfile (profile: string)
+error NetworkNotFound (ssid: string)
+error PermissionDenied ()
+error InvalidArgument (field: string, reason: string)
+error SecretRequired (ssid: string)
+error AuthenticationFailed (reason: string)
+error ConnectionFailed (reason: string)
+error Timeout ()
+error NotSupported (reason: string)
+error Busy ()

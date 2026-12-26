@@ -5,7 +5,7 @@ members = ["crates/wifid-proto", "crates/wifid", "crates/wifictl"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "GPL-2.0-or-later"
+license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]

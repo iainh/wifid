@@ -86,6 +86,8 @@ pub enum Input {
     Rfkill { enabled: bool },
     Dhcp { ifindex: u32, generation: u64, event: dhcp::Event },
     Supplicant { ifindex: u32, generation: u64, event: SupplicantEvent },
+    /// The system woke from sleep.
+    Resumed,
     Shutdown,
 }
 
@@ -117,6 +119,8 @@ struct Activation {
     explicit: bool,
     waiters: Vec<Waiter>,
     tasks: Vec<JoinHandle<()>>,
+    /// The DHCP client, kept apart so a resume can restart it.
+    dhcp: Option<JoinHandle<()>>,
     // Wi-Fi
     ssid_raw: Vec<u8>,
     bss: Option<Bss>,
@@ -256,6 +260,10 @@ impl Manager {
                 true
             }
         };
+        let resume_tx = tx.clone();
+        tokio::spawn(crate::logind::watch(move || {
+            let _ = resume_tx.send(Input::Resumed);
+        }));
         let watchdog = sd::watchdog_interval().map(|d| (d, Instant::now() + d));
         let send_hostname = cfg.send_hostname;
         let mut m = Manager {
@@ -393,7 +401,10 @@ impl Manager {
     async fn probe_wiphy(&mut self, ifindex: u32) {
         let Some(nl) = self.nl.as_mut() else { return };
         let wiphy = nl.interfaces().await.ok().and_then(|i| i.into_iter().find(|i| i.ifindex == ifindex)).map(|i| i.wiphy);
+        // WIFID_NO_SAE=1 makes wifid treat the driver as WPA2-only, so a
+        // WPA2/WPA3 network exercises wifid's own 4-way handshake.
         let sae = match wiphy {
+            _ if std::env::var_os("WIFID_NO_SAE").is_some_and(|v| v == "1") => false,
             Some(w) => nl.sae_offload(w).await.unwrap_or_else(|e| {
                 log::warn!("reading wiphy {w}: {e}");
                 false
@@ -453,6 +464,11 @@ impl Manager {
 
     fn set_phase(&mut self, ifindex: u32, phase: Phase, timeout: Option<Duration>) {
         let Some(act) = self.links.get_mut(&ifindex).and_then(|l| l.act.as_mut()) else { return };
+        // Leaving Connected (a lost lease) times the reconnection afresh.
+        if act.phase == Phase::Connected && phase != Phase::Connected {
+            act.started = Instant::now();
+            act.marks.clear();
+        }
         if act.phase != phase || act.marks.is_empty() {
             act.marks.push((phase, Instant::now()));
         }
@@ -588,6 +604,7 @@ impl Manager {
                     self.supplicant_event(ifindex, event).await;
                 }
             }
+            Input::Resumed => self.resumed().await,
             Input::Shutdown => {}
         }
     }
@@ -809,6 +826,7 @@ impl Manager {
             explicit,
             waiters: waiter.into_iter().collect(),
             tasks: vec![],
+            dhcp: None,
             ssid_raw,
             bss: None,
             rsn: None,
@@ -932,22 +950,62 @@ impl Manager {
         }
     }
 
+    /// Starts (or restarts) the DHCP client for a link's activation,
+    /// seeded with what was last learned on this network.
+    fn spawn_dhcp(&mut self, ifindex: u32) {
+        let Some(link) = self.links.get_mut(&ifindex) else { return };
+        let Some(act) = link.act.as_mut() else { return };
+        let cfg = dhcp::Config {
+            ifindex,
+            mac: link.mac,
+            hostname: self.hostname.clone(),
+            known: self.store.cache(&act.profile.id).and_then(|c| c.lease.clone()),
+        };
+        let (tx, generation) = (self.tx.clone(), act.generation);
+        if let Some(old) = act.dhcp.take() {
+            old.abort();
+        }
+        act.dhcp = Some(tokio::spawn(dhcp::run(cfg, move |event| {
+            let _ = tx.send(Input::Dhcp { ifindex, generation, event });
+        })));
+    }
+
+    /// After sleep, nothing timed while asleep can be trusted: DHCP timers
+    /// stopped, and the network may have changed. Re-check every link.
+    async fn resumed(&mut self) {
+        for ifindex in self.links.keys().copied().collect::<Vec<_>>() {
+            let Some(link) = self.links.get_mut(&ifindex) else { continue };
+            if let Some(w) = link.wifi.as_mut() {
+                w.backoff = SCAN_BACKOFF_MIN;
+                w.prefer_quick = true;
+                if link.act.is_none() {
+                    w.next_scan = Some(Instant::now());
+                }
+            }
+            link.retry_at = link.retry_at.map(|_| Instant::now());
+            let Some(act) = link.act.as_ref() else { continue };
+            if act.dhcp.is_none() || !matches!(act.phase, Phase::Configuring | Phase::Connected) {
+                continue;
+            }
+            let id = act.profile.id.clone();
+            let expired = self.store.cache(&id).and_then(|c| c.lease.as_ref()).is_none_or(|l| l.expires <= dhcp::unix_now());
+            if expired {
+                log::info!("{}: lease expired during sleep", link.name);
+                self.dhcp_event(ifindex, dhcp::Event::Lost).await;
+            }
+            // The rejoin confirms the address in milliseconds when the
+            // network is the same, and replaces it when it is not.
+            self.spawn_dhcp(ifindex);
+        }
+    }
+
     async fn start_ip(&mut self, ifindex: u32) {
         let Some(link) = self.links.get_mut(&ifindex) else { return };
         let Some(act) = link.act.as_mut() else { return };
         let metric = if link.kind == DeviceKind::Wifi { METRIC_WIFI } else { METRIC_ETHERNET };
         match act.profile.ipv4.method {
             Ipv4Method::Dhcp => {
-                let cfg = dhcp::Config {
-                    ifindex,
-                    mac: link.mac,
-                    hostname: self.hostname.clone(),
-                    known: self.store.cache(&act.profile.id).and_then(|c| c.lease.clone()),
-                };
-                let (tx, generation) = (self.tx.clone(), act.generation);
-                act.tasks.push(tokio::spawn(dhcp::run(cfg, move |event| {
-                    let _ = tx.send(Input::Dhcp { ifindex, generation, event });
-                })));
+                self.spawn_dhcp(ifindex);
                 self.set_phase(ifindex, Phase::Configuring, Some(DHCP_TIMEOUT));
             }
             Ipv4Method::Static => {
@@ -1051,7 +1109,7 @@ impl Manager {
         let Some(link) = self.links.get_mut(&ifindex) else { return };
         let Some(act) = link.act.take() else { return };
         log::debug!("{}: tearing down {}", link.name, act.profile.id);
-        for t in &act.tasks {
+        for t in act.tasks.iter().chain(&act.dhcp) {
             t.abort();
         }
         let kind = link.kind;
@@ -1427,7 +1485,7 @@ impl Manager {
                 self.connected(ifindex);
             }
             dhcp::Event::Lost => {
-                let applied = act.applied.clone();
+                let (applied, phase) = (act.applied.clone(), act.phase);
                 for (a, p) in applied {
                     let _ = self.rtnl.del_addr(ifindex, a, p).await;
                 }
@@ -1435,8 +1493,11 @@ impl Manager {
                     act.applied.clear();
                     act.lease = None;
                 }
-                // The DHCP task keeps trying; wait for it without a deadline.
-                self.set_phase(ifindex, Phase::Configuring, None);
+                // The DHCP task keeps trying. A first connect keeps its
+                // deadline; a lost lease waits without one.
+                if phase != Phase::Configuring {
+                    self.set_phase(ifindex, Phase::Configuring, None);
+                }
             }
             dhcp::Event::Learned(saved) => {
                 let id = act.profile.id.clone();

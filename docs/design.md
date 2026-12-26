@@ -26,6 +26,9 @@ In scope today:
   with passphrases encrypted at rest (see below).
 - Fast rejoin of known networks: quick scans of remembered channels and
   macOS-style network recognition for DHCP (see below).
+- Suspend and resume through logind (see below).
+- NetworkManager's online-state D-Bus API, so desktop apps that ask
+  NetworkManager whether the machine is online keep working (see below).
 - A Varlink API that both `wifictl` and the future GUI use.
 
 Planned, in rough order: WPA3 on SoftMAC (mac80211) drivers such as
@@ -62,6 +65,11 @@ hotspot mode. Use systemd-networkd or dedicated tools for those.
 
 ## systemd integration
 
+- `make` builds as your user; `sudo make install` copies the binaries,
+  units, D-Bus policy, and this document under `PREFIX` (default `/usr`)
+  and never runs cargo. Then `systemctl enable --now wifid.service`.
+  `Conflicts=` and ordering against NetworkManager, iwd, wpa_supplicant,
+  and systemd-networkd make systemd stop them before wifid starts.
 - `Type=notify` with `READY=1`, `STATUS=` (shown by `systemctl status`),
   and the watchdog. wifid pings it from the manager loop, so a stalled
   manager gets the service restarted.
@@ -73,7 +81,13 @@ hotspot mode. Use systemd-networkd or dedicated tools for those.
   systemd-networkd runs, since it would tear down their links. `--force`
   overrides this; the tests use it inside a private network namespace.
 - Logs go to stderr with `<N>` priority prefixes, which journald maps to
-  priorities. `WIFID_LOG=debug` turns on debug output.
+  priorities. `WIFID_LOG=debug` turns on debug output. `WIFID_NO_SAE=1`
+  hides the driver's WPA3 support, so a mixed WPA2/WPA3 network runs
+  wifid's own WPA2 handshake (for testing).
+- wifid warns at start-up when `/etc/resolv.conf` does not point to
+  systemd-resolved, since programs that read it would keep a previous
+  network manager's servers. Link it to
+  `/run/systemd/resolve/stub-resolv.conf`.
 - The unit runs with only `CAP_NET_ADMIN` and `CAP_NET_RAW` and a strict
   sandbox (`systemd-analyze security` exposure 3.1).
 
@@ -118,6 +132,41 @@ last lease, including the router's hardware address (`cache.toml`).
 The log records each connection's time and its phases, for example
 `wlan0: connected to home in 640 ms (scanning 60, associating 450,
 handshake 5, configuring 125)`.
+
+## Suspend and resume
+
+wifid follows logind's `PrepareForSleep` signal, accepting it only from
+`org.freedesktop.login1`. It takes no sleep inhibitor and leaves links
+as they are, so a connection the firmware kept across sleep is back at
+once. Its timers stop during sleep, so on resume it re-checks instead of
+trusting them:
+
+- Scan backoff resets, and the next scan covers the remembered channels
+  first.
+- A lease that expired while asleep is dropped.
+- DHCP restarts on each connected link with network recognition: on the
+  same network the address comes back after one ARP round trip; on a
+  different network the server refuses it and wifid gets a new one; with
+  no server, the unexpired lease is kept.
+
+## NetworkManager compatibility
+
+Desktop apps often ask NetworkManager whether the machine is online
+(GLib's `GNetworkMonitor`, Qt's `QNetworkInformation`). wifid takes the
+`org.freedesktop.NetworkManager` bus name and answers just that: `State`,
+`Connectivity`, `PrimaryConnectionType`, `WirelessEnabled`, and a few
+constant properties through `org.freedesktop.DBus.Properties`, the
+`state()` and `CheckConnectivity()` methods, and the `StateChanged` and
+`PropertiesChanged` signals. A connected device with a default route
+counts as full connectivity, as in NetworkManager with its connectivity
+check off.
+
+Every other call fails with `UnknownMethod` or `UnknownObject`, so a full
+NetworkManager client such as nmcli, or a settings app that calls
+`GetManagedObjects`, reports NetworkManager as unusable instead of
+hanging. Settings apps talk to wifid through io.wifid instead.
+`/usr/share/dbus-1/system.d/wifid.conf` lets root own the name; while
+NetworkManager runs, wifid refuses to start, so the two never compete.
 
 ## Waiting for the network at boot
 
@@ -198,3 +247,4 @@ builds with Zig 0.17.1 and has been run against the daemon.
 | `/var/lib/wifid/secrets.cred` | the passphrase key, as a systemd credential |
 | `/var/lib/wifid/cache.toml` | per network: last channels and lease |
 | `/run/wifid/io.wifid` | the Varlink socket |
+| `/usr/share/dbus-1/system.d/wifid.conf` | lets wifid own `org.freedesktop.NetworkManager` |

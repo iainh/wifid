@@ -1,11 +1,14 @@
 //! wifid: a small network manager for systemd systems.
 
 mod config;
+mod dbus;
 mod dhcp;
 mod ipc;
 mod log;
+mod logind;
 mod manager;
 mod netlink;
+mod nm;
 mod packet;
 mod profiles;
 mod resolved;
@@ -82,6 +85,7 @@ fn listener(path: &std::path::Path) -> std::io::Result<UnixListener> {
         std.set_nonblocking(true)?;
         return UnixListener::from_std(std);
     }
+    log::info!("listening on {}", path.display());
     if let Some(dir) = path.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
     }
@@ -119,9 +123,11 @@ async fn run(args: Args, cfg: config::Config) -> std::io::Result<()> {
     let (state_tx, state_rx) = watch::channel(Arc::new(wifid_proto::State::default()));
     let manager = manager::Manager::new(cfg, store, tx.clone(), state_tx).await?;
 
+    resolved::check_resolv_conf();
     let listener = listener(&args.socket)?;
-    let ctx = Arc::new(ipc::Ctx { tx: tx.clone(), state: state_rx, admin_gid });
+    let ctx = Arc::new(ipc::Ctx { tx: tx.clone(), state: state_rx.clone(), admin_gid });
     tokio::spawn(ipc::serve(listener, ctx));
+    tokio::spawn(nm::serve(state_rx));
 
     let shutdown = tx.clone();
     tokio::spawn(async move {
@@ -134,7 +140,7 @@ async fn run(args: Args, cfg: config::Config) -> std::io::Result<()> {
         let _ = shutdown.send(manager::Input::Shutdown);
     });
 
-    log::info!("wifid {} ready on {}", env!("CARGO_PKG_VERSION"), args.socket.display());
+    log::info!("wifid {} ready", env!("CARGO_PKG_VERSION"));
     sd::notify("READY=1");
     manager.run(rx).await;
     Ok(())

@@ -2,10 +2,13 @@
 Description=wifid network manager
 Documentation=file:///usr/share/doc/wifid/design.md
 Wants=network.target systemd-resolved.service
+Requires=wifid.socket
 Before=network.target
-After=systemd-udevd.service dbus.service
-# wifid owns the links it manages; these would fight over them.
+After=wifid.socket systemd-udevd.service dbus.service
+# wifid owns the links it manages; these would fight over them. Ordering
+# against them makes systemd finish stopping them before wifid starts.
 Conflicts=NetworkManager.service iwd.service wpa_supplicant.service systemd-networkd.service
+After=NetworkManager.service iwd.service wpa_supplicant.service systemd-networkd.service
 
 [Service]
 Type=notify

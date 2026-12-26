@@ -74,7 +74,7 @@ pub struct Saved {
     pub expires: u64,
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -422,7 +422,7 @@ impl Client {
             tokio::select! {
                 r = &mut reboot => return match r {
                     Some(Some((mac, lease))) => Rejoin::Acked { server_mac: mac, lease, recognised },
-                    Some(None) => Rejoin::Refused { recognised },
+                    Some(None) => Rejoin::Refused,
                     // No server, but the network is the one we know: RFC 2131
                     // 3.7 lets us keep the address until the lease ends.
                     None if recognised => Rejoin::Kept,
@@ -474,7 +474,7 @@ impl Client {
 
 enum Rejoin {
     Acked { server_mac: [u8; 6], lease: Lease, recognised: bool },
-    Refused { recognised: bool },
+    Refused,
     /// The router answered but no server did.
     Kept,
     Unknown,
@@ -557,11 +557,11 @@ pub async fn run(mut cfg: Config, emit: impl Fn(Event)) {
                     router_mac = k.router_mac;
                     start = k.remaining().map(|l| (k.server_mac, l));
                 }
-                Rejoin::Refused { recognised } => {
+                Rejoin::Refused => {
+                    // The address may be in use from before (a cached
+                    // reuse, or a link that slept); it must go now.
                     log::info!("DHCP: server refused {}; asking for a new address", k.addr);
-                    if recognised {
-                        emit(Event::Lost);
-                    }
+                    emit(Event::Lost);
                 }
                 Rejoin::Unknown => {}
             }

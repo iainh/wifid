@@ -58,7 +58,9 @@ hotspot mode. Use systemd-networkd or dedicated tools for those.
   failed explicit connect is never retried behind the user's back.
 - **The kernel holds state that must outlive us.** DHCP addresses carry
   the lease lifetime, so the kernel removes them if wifid dies. On start,
-  wifid flushes stale addresses and disconnects stale associations.
+  wifid flushes stale addresses and disconnects stale associations. It
+  also resets the dormant link mode iwd and wpa_supplicant leave behind,
+  since systemd-resolved ignores links the kernel reports as dormant.
 - **Readers never touch the manager.** The manager publishes an immutable
   snapshot after each input. `GetState` and `Monitor` read it directly, so
   a slow GUI cannot stall networking.

@@ -15,7 +15,10 @@ const RTMGRP_LINK: u32 = 1;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
+const IFLA_OPERSTATE: u16 = 16;
+const IFLA_LINKMODE: u16 = 17;
 const IFLA_LINKINFO: u16 = 18;
+const IF_OPER_UP: u8 = 6;
 const IFLA_INFO_KIND: u16 = 1;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -164,8 +167,20 @@ impl Rtnl {
         Ok(self.sock.request(m).await?.iter().filter_map(|m| parse_addr(&m.payload)).collect())
     }
 
+    /// Brings a link up or down. Bringing it up also resets the link mode:
+    /// iwd and wpa_supplicant leave Wi-Fi links in dormant mode, where the
+    /// kernel reports each association as dormant until the supplicant
+    /// marks it up, and systemd-resolved ignores dormant links. wifid
+    /// configures addresses only after the handshake, so it needs no
+    /// dormant gate: in the default mode the link is up while associated.
     pub async fn set_up(&mut self, ifindex: u32, up: bool) -> io::Result<()> {
-        let m = MsgBuilder::new(RTM_NEWLINK, 0).header(&ifinfomsg(ifindex, if up { IFF_UP } else { 0 }, IFF_UP));
+        let mut m = MsgBuilder::new(RTM_NEWLINK, 0).header(&ifinfomsg(ifindex, if up { IFF_UP } else { 0 }, IFF_UP));
+        if up {
+            // The kernel recomputes the state only on the next carrier
+            // change; this lifts a current dormant state now. It has no
+            // effect without carrier.
+            m.u8(IFLA_LINKMODE, 0).u8(IFLA_OPERSTATE, IF_OPER_UP);
+        }
         self.sock.request(m).await.map(drop)
     }
 

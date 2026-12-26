@@ -1,16 +1,24 @@
 //! DHCPv4 client (RFC 2131) over an AF_PACKET socket.
 //!
+//! Rejoining a known network follows macOS: while asking the server to
+//! confirm the previous address (INIT-REBOOT), the client sends a unicast
+//! ARP to the router it saw last time (DNAv4, RFC 4436). If that router
+//! answers from the same hardware address and the lease has time left, the
+//! cached lease is used at once and DHCP confirms or corrects it after.
+//!
 //! Every phase uses the packet socket: before an address is configured the
 //! kernel's reverse-path filter would drop replies to a UDP socket, and after
 //! that the server's unicast replies still reach the packet socket.
 
 use crate::log;
 use crate::packet::PacketSocket;
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 const ETH_P_IP: u16 = 0x0800;
+const ETH_P_ARP: u16 = 0x0806;
 const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
 
@@ -36,17 +44,80 @@ pub struct Lease {
 
 #[derive(Debug)]
 pub enum Event {
+    /// Use this lease. Sent again whenever it is renewed or replaced.
     Bound(Lease),
     /// The lease ran out or the server refused it; the address must go.
     Lost,
+    /// What to remember about this network for the next rejoin.
+    Learned(Saved),
+}
+
+/// A lease as remembered between connections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<Ipv4Addr>,
+    /// The router's hardware address: what recognises the network on rejoin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_mac: Option<[u8; 6]>,
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    pub server: Ipv4Addr,
+    pub server_mac: [u8; 6],
+    /// Unix time the lease runs out.
+    pub expires: u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl Saved {
+    fn new(lease: &Lease, server_mac: [u8; 6], router_mac: Option<[u8; 6]>) -> Saved {
+        Saved {
+            addr: lease.addr,
+            prefix: lease.prefix,
+            router: lease.router,
+            router_mac,
+            dns: lease.dns.clone(),
+            domain: lease.domain.clone(),
+            mtu: lease.mtu,
+            server: lease.server,
+            server_mac,
+            expires: unix_now() + u64::from(lease.lease_secs),
+        }
+    }
+
+    /// The lease with the time it has left, if any.
+    fn remaining(&self) -> Option<Lease> {
+        let left = u32::try_from(self.expires.saturating_sub(unix_now())).unwrap_or(u32::MAX);
+        (left >= 10).then(|| Lease {
+            addr: self.addr,
+            prefix: self.prefix,
+            router: self.router,
+            dns: self.dns.clone(),
+            domain: self.domain.clone(),
+            mtu: self.mtu,
+            server: self.server,
+            lease_secs: left,
+            t1: left / 2,
+            t2: left / 8 * 7,
+        })
+    }
 }
 
 pub struct Config {
     pub ifindex: u32,
     pub mac: [u8; 6],
     pub hostname: Option<String>,
-    /// Address from an earlier lease on this network, tried first (INIT-REBOOT).
-    pub previous: Option<Ipv4Addr>,
+    /// The lease from the last time on this network, tried first.
+    pub known: Option<Saved>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,9 +352,12 @@ const BROADCAST: Dest = Dest { mac: BROADCAST_MAC, src: Ipv4Addr::UNSPECIFIED, d
 
 impl Client {
     /// Sends a request and waits for a reply of one of `kinds`, retransmitting
-    /// with exponential backoff (RFC 2131 4.1) until `deadline`.
+    /// with exponential backoff (RFC 2131 4.1) until `deadline`. The first
+    /// retry comes after one second: the first frame after a Wi-Fi link
+    /// comes up is often lost, and waiting the RFC's four seconds for it is
+    /// most of a slow connect.
     async fn exchange(&self, out: &mut Out<'_>, dest: Dest, kinds: &[u8], deadline: Instant) -> Option<([u8; 6], Message)> {
-        let mut wait = Duration::from_secs(2);
+        let mut wait = Duration::from_secs(1);
         loop {
             out.secs = self.started.elapsed().as_secs().min(u16::MAX as u64) as u16;
             let pkt = ip_udp(dest.src, dest.dst, &build(out));
@@ -318,13 +392,52 @@ impl Client {
         }
     }
 
-    /// INIT-REBOOT: asks to keep a previous address. Fast when it works.
-    async fn reboot(&self, addr: Ipv4Addr) -> Option<([u8; 6], Lease)> {
+    /// INIT-REBOOT: asks to keep a previous address. None when no server
+    /// answers; Some(None) when one refuses.
+    async fn reboot(&self, addr: Ipv4Addr) -> Option<Option<([u8; 6], Lease)>> {
         let mut out = self.out(REQUEST);
         out.requested = Some(addr);
         let deadline = Instant::now() + Duration::from_secs(4);
         let (mac, m) = self.exchange(&mut out, BROADCAST, &[ACK, NAK], deadline).await?;
-        if m.kind == ACK { Some((mac, m.lease()?)) } else { None }
+        Some(if m.kind == ACK { m.lease().map(|l| (mac, l)) } else { None })
+    }
+
+    /// Rejoins a known network: INIT-REBOOT, with DNAv4 alongside it when
+    /// the lease has time left and the router's address is known.
+    async fn rejoin(&self, k: &Saved, emit: &impl Fn(Event)) -> Rejoin {
+        let cached = k.remaining();
+        let probe = async {
+            match (&cached, k.router, k.router_mac) {
+                (Some(_), Some(router), Some(rmac)) => {
+                    let probe = Arp { ifindex: self.cfg.ifindex, mac: self.cfg.mac, sender: k.addr };
+                    probe.ask(router, rmac, 3, Duration::from_millis(100)).await == Some(rmac)
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        let reboot = self.reboot(k.addr);
+        tokio::pin!(probe, reboot);
+        let (mut recognised, mut probed) = (false, false);
+        loop {
+            tokio::select! {
+                r = &mut reboot => return match r {
+                    Some(Some((mac, lease))) => Rejoin::Acked { server_mac: mac, lease, recognised },
+                    Some(None) => Rejoin::Refused { recognised },
+                    // No server, but the network is the one we know: RFC 2131
+                    // 3.7 lets us keep the address until the lease ends.
+                    None if recognised => Rejoin::Kept,
+                    None => Rejoin::Unknown,
+                },
+                ok = &mut probe, if !probed => {
+                    probed = true;
+                    recognised = ok;
+                    if let Some(l) = cached.as_ref().filter(|_| ok) {
+                        log::info!("DHCP: router answered; reusing {}/{} while the server confirms", l.addr, l.prefix);
+                        emit(Event::Bound(l.clone()));
+                    }
+                }
+            }
+        }
     }
 
     /// SELECTING and REQUESTING; retries until a server answers.
@@ -359,8 +472,62 @@ impl Client {
     }
 }
 
+enum Rejoin {
+    Acked { server_mac: [u8; 6], lease: Lease, recognised: bool },
+    Refused { recognised: bool },
+    /// The router answered but no server did.
+    Kept,
+    Unknown,
+}
+
+/// ARP over a packet socket: enough to ask one host for its address.
+struct Arp {
+    ifindex: u32,
+    mac: [u8; 6],
+    /// Our address, sent as the sender of each request.
+    sender: Ipv4Addr,
+}
+
+fn arp_request(sha: [u8; 6], spa: Ipv4Addr, tpa: Ipv4Addr) -> Vec<u8> {
+    let mut p = vec![0, 1, 8, 0, 6, 4, 0, 1];
+    p.extend_from_slice(&sha);
+    p.extend_from_slice(&spa.octets());
+    p.extend_from_slice(&[0; 6]);
+    p.extend_from_slice(&tpa.octets());
+    p
+}
+
+/// The sender of an ARP reply, as (hardware, protocol) address.
+fn arp_reply_sender(p: &[u8]) -> Option<([u8; 6], Ipv4Addr)> {
+    if p.len() < 28 || p[0..8] != [0, 1, 8, 0, 6, 4, 0, 2] {
+        return None;
+    }
+    Some((p[8..14].try_into().ok()?, Ipv4Addr::new(p[14], p[15], p[16], p[17])))
+}
+
+impl Arp {
+    /// Asks `dst` (a hardware address, or broadcast) who has `target`, and
+    /// returns the hardware address that answers for it.
+    async fn ask(&self, target: Ipv4Addr, dst: [u8; 6], tries: u32, interval: Duration) -> Option<[u8; 6]> {
+        let sock = PacketSocket::open(self.ifindex, ETH_P_ARP).map_err(|e| log::warn!("ARP socket: {e}")).ok()?;
+        let req = arp_request(self.mac, self.sender, target);
+        for _ in 0..tries {
+            if let Err(e) = sock.send(dst, &req).await {
+                log::debug!("ARP send: {e}");
+            }
+            let until = Instant::now() + interval;
+            while let Ok(Ok((_, p))) = timeout_at(until, sock.recv()).await {
+                if let Some((mac, _)) = arp_reply_sender(&p).filter(|(_, ip)| *ip == target) {
+                    return Some(mac);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Runs DHCP on a link until the task is aborted.
-pub async fn run(cfg: Config, emit: impl Fn(Event)) {
+pub async fn run(mut cfg: Config, emit: impl Fn(Event)) {
     let sock = match PacketSocket::open(cfg.ifindex, ETH_P_IP) {
         Ok(s) => s,
         Err(e) => {
@@ -371,22 +538,47 @@ pub async fn run(cfg: Config, emit: impl Fn(Event)) {
     if let Err(e) = sock.attach_filter(&FILTER) {
         log::warn!("DHCP filter: {e}");
     }
-    let mut previous = cfg.previous;
+    let mut known = cfg.known.take();
     let mut c = Client { sock, cfg, started: Instant::now() };
     loop {
         c.started = Instant::now();
-        let rebooted = match previous.take() {
-            Some(addr) => c.reboot(addr).await,
-            None => None,
-        };
-        let (mut server_mac, mut lease) = match rebooted {
-            Some(r) => r,
+        let mut router_mac = None;
+        let mut start = None;
+        if let Some(k) = known.take() {
+            match c.rejoin(&k, &emit).await {
+                Rejoin::Acked { server_mac, lease, recognised } => {
+                    // Keep the router's address only if it just answered from it.
+                    if recognised && lease.router == k.router {
+                        router_mac = k.router_mac;
+                    }
+                    start = Some((server_mac, lease));
+                }
+                Rejoin::Kept => {
+                    router_mac = k.router_mac;
+                    start = k.remaining().map(|l| (k.server_mac, l));
+                }
+                Rejoin::Refused { recognised } => {
+                    log::info!("DHCP: server refused {}; asking for a new address", k.addr);
+                    if recognised {
+                        emit(Event::Lost);
+                    }
+                }
+                Rejoin::Unknown => {}
+            }
+        }
+        let (mut server_mac, mut lease) = match start {
+            Some(s) => s,
             None => c.discover().await,
         };
         loop {
             let bound = Instant::now();
             log::info!("DHCP: bound {}/{} for {}s from {}", lease.addr, lease.prefix, lease.lease_secs, lease.server);
             emit(Event::Bound(lease.clone()));
+            if let (Some(router), None) = (lease.router, router_mac) {
+                let arp = Arp { ifindex: c.cfg.ifindex, mac: c.cfg.mac, sender: lease.addr };
+                router_mac = arp.ask(router, BROADCAST_MAC, 3, Duration::from_millis(300)).await;
+            }
+            emit(Event::Learned(Saved::new(&lease, server_mac, router_mac)));
             let t1 = bound + Duration::from_secs(lease.t1.into());
             let t2 = bound + Duration::from_secs(lease.t2.into());
             let expiry = bound + Duration::from_secs(lease.lease_secs.into());
@@ -399,6 +591,9 @@ pub async fn run(cfg: Config, emit: impl Fn(Event)) {
             }
             match result {
                 Some(Ok((mac, l))) => {
+                    if l.router != lease.router {
+                        router_mac = None;
+                    }
                     server_mac = mac;
                     lease = l;
                 }
@@ -443,7 +638,7 @@ mod tests {
 
     #[test]
     fn builds_request_with_options_and_valid_checksums() {
-        let cfg = Config { ifindex: 1, mac: [2, 0, 0, 0, 0, 9], hostname: Some("box".into()), previous: None };
+        let cfg = Config { ifindex: 1, mac: [2, 0, 0, 0, 0, 9], hostname: Some("box".into()), known: None };
         let out = Out {
             kind: REQUEST,
             xid: 7,
@@ -472,5 +667,36 @@ mod tests {
         let mut as_reply = pkt.clone();
         as_reply[22..24].copy_from_slice(&68u16.to_be_bytes());
         assert_eq!(udp_payload(&as_reply), Some(&payload[..]));
+    }
+
+    #[test]
+    fn arp_request_asks_for_the_router_and_reply_names_it() {
+        let me = [2, 0, 0, 0, 0, 9];
+        let req = arp_request(me, Ipv4Addr::new(10, 0, 0, 7), Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(req.len(), 28);
+        assert_eq!(&req[6..8], &[0, 1], "a request");
+        assert_eq!(&req[8..14], &me);
+        assert_eq!(&req[14..18], &[10, 0, 0, 7]);
+        assert_eq!(&req[24..28], &[10, 0, 0, 1]);
+        assert_eq!(arp_reply_sender(&req), None, "requests are not replies");
+        // The router's reply swaps the roles.
+        let mut reply = req.clone();
+        reply[7] = 2;
+        reply[8..14].copy_from_slice(&[0xaa; 6]);
+        reply[14..18].copy_from_slice(&[10, 0, 0, 1]);
+        assert_eq!(arp_reply_sender(&reply), Some(([0xaa; 6], Ipv4Addr::new(10, 0, 0, 1))));
+    }
+
+    #[test]
+    fn cached_lease_counts_down_and_survives_toml() {
+        let lease = parse(&reply(ACK, 1, [2, 0, 0, 0, 0, 9])).unwrap().lease().unwrap();
+        let saved = Saved::new(&lease, [0xbb; 6], Some([0xaa; 6]));
+        let text = toml::to_string(&saved).unwrap();
+        assert_eq!(toml::from_str::<Saved>(&text).unwrap(), saved);
+        let left = saved.remaining().unwrap();
+        assert!((3595..=3600).contains(&left.lease_secs));
+        assert_eq!(left.t1, left.lease_secs / 2);
+        let expired = Saved { expires: unix_now() + 5, ..saved };
+        assert!(expired.remaining().is_none(), "too little left to reuse");
     }
 }

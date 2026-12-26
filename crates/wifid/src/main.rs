@@ -11,6 +11,7 @@ mod profiles;
 mod resolved;
 mod rfkill;
 mod sd;
+mod secrets;
 mod wifi;
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -107,7 +108,9 @@ fn main() {
 }
 
 async fn run(args: Args, cfg: config::Config) -> std::io::Result<()> {
-    let store = profiles::Store::load(&args.state_dir)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&args.state_dir)?;
+    let vault = secrets::Vault::open(&args.state_dir).await;
+    let store = profiles::Store::load(&args.state_dir, vault)?;
     let admin_gid = ipc::group_id(&cfg.admin_group);
     if admin_gid.is_none() {
         log::warn!("admin group {:?} not found; only root may change settings", cfg.admin_group);

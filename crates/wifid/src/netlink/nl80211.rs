@@ -32,6 +32,7 @@ const ATTR_KEY_SEQ: u16 = 10;
 const ATTR_STA_INFO: u16 = 21;
 const ATTR_WIPHY_FREQ: u16 = 38;
 const ATTR_IE: u16 = 42;
+const ATTR_SCAN_FREQUENCIES: u16 = 44;
 const ATTR_SCAN_SSIDS: u16 = 45;
 const ATTR_BSS: u16 = 47;
 const ATTR_SSID: u16 = 52;
@@ -281,14 +282,21 @@ impl Nl80211 {
     }
 
     /// Starts a scan. Results arrive as Event::ScanDone. Probes the wildcard
-    /// SSID plus any given hidden SSIDs.
-    pub async fn trigger_scan(&mut self, ifindex: u32, ssids: &[&[u8]]) -> io::Result<()> {
+    /// SSID plus any given hidden SSIDs, on `freqs` only when not empty.
+    pub async fn trigger_scan(&mut self, ifindex: u32, ssids: &[&[u8]], freqs: &[u32]) -> io::Result<()> {
         let mut m = self.msg(CMD_TRIGGER_SCAN, 0);
         m.u32(ATTR_IFINDEX, ifindex).nest_start(ATTR_SCAN_SSIDS).attr(1, b"");
         for (i, s) in ssids.iter().enumerate() {
             m.attr(i as u16 + 2, s);
         }
         m.nest_end();
+        if !freqs.is_empty() {
+            m.nest_start(ATTR_SCAN_FREQUENCIES);
+            for (i, f) in freqs.iter().enumerate() {
+                m.u32(i as u16 + 1, *f);
+            }
+            m.nest_end();
+        }
         self.sock.request(m).await.map(drop)
     }
 

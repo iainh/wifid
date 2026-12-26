@@ -110,6 +110,10 @@ struct Activation {
     generation: u64,
     phase: Phase,
     deadline: Option<Instant>,
+    /// When the activation started and when it entered each phase, for the
+    /// connect-time log line.
+    started: Instant,
+    marks: Vec<(Phase, Instant)>,
     explicit: bool,
     waiters: Vec<Waiter>,
     tasks: Vec<JoinHandle<()>>,
@@ -141,6 +145,11 @@ struct WifiLink {
     own_disconnects: u32,
     /// The driver can run WPA3's SAE itself.
     sae_offload: bool,
+    /// The next autoconnect scan should first try the channels known
+    /// networks were last joined on.
+    prefer_quick: bool,
+    /// The running or last scan covered only known channels.
+    quick: bool,
 }
 
 struct Link {
@@ -351,6 +360,8 @@ impl Manager {
                     next_signal: None,
                     own_disconnects: 0,
                     sae_offload: false,
+                    prefer_quick: true,
+                    quick: false,
                 }),
                 retry_at: None,
             },
@@ -442,6 +453,9 @@ impl Manager {
 
     fn set_phase(&mut self, ifindex: u32, phase: Phase, timeout: Option<Duration>) {
         let Some(act) = self.links.get_mut(&ifindex).and_then(|l| l.act.as_mut()) else { return };
+        if act.phase != phase || act.marks.is_empty() {
+            act.marks.push((phase, Instant::now()));
+        }
         act.phase = phase;
         act.deadline = timeout.map(|t| Instant::now() + t);
         let state = match phase {
@@ -614,6 +628,7 @@ impl Manager {
                 if let Some(w) = self.links.get_mut(&ifindex).and_then(|l| l.wifi.as_mut()) {
                     w.backoff = SCAN_BACKOFF_MIN;
                     w.next_scan = Some(Instant::now());
+                    w.prefer_quick = true;
                 }
             } else {
                 self.teardown(ifindex, Err(Error::ConnectionFailed { reason: "Wi-Fi was disabled".into() })).await;
@@ -650,7 +665,7 @@ impl Manager {
         let r = match cmd {
             Command::Scan { device } => match self.find_link(device.as_deref(), DeviceKind::Wifi) {
                 Ok(ifindex) => {
-                    return self.scan(ifindex, Some(Waiter { tx, ok: json!({}) })).await;
+                    return self.scan(ifindex, Some(Waiter { tx, ok: json!({}) }), &[]).await;
                 }
                 Err(e) => Err(e),
             },
@@ -743,6 +758,7 @@ impl Manager {
                 autoconnect: true,
                 priority: 0,
                 interface: None,
+                secret: None,
                 ipv4: Default::default(),
             }
         });
@@ -788,6 +804,8 @@ impl Manager {
             generation: self.generation,
             phase: Phase::Scanning,
             deadline: None,
+            started: Instant::now(),
+            marks: vec![],
             explicit,
             waiters: waiter.into_iter().collect(),
             tasks: vec![],
@@ -807,13 +825,16 @@ impl Manager {
         match link.kind {
             DeviceKind::Ethernet => self.start_ip(ifindex).await,
             DeviceKind::Wifi => {
-                let ssid = link.act.as_ref().unwrap().profile.ssid.clone().unwrap_or_default();
+                let act = link.act.as_ref().unwrap();
+                let (id, ssid) = (act.profile.id.clone(), act.profile.ssid.clone().unwrap_or_default());
                 if self.best_bss(ifindex, &ssid).is_some() {
                     self.associate(ifindex).await;
                 } else {
-                    // Not in the cached results: scan, and probe for it if hidden.
+                    // Not in the cached results: scan where it was last seen
+                    // first, and probe for it if hidden.
+                    let freqs = self.store.cache(&id).map(|c| c.freqs.clone()).unwrap_or_default();
                     self.set_phase(ifindex, Phase::Scanning, Some(SCAN_TIMEOUT));
-                    self.scan(ifindex, None).await;
+                    self.scan(ifindex, None, &freqs).await;
                 }
             }
         }
@@ -921,7 +942,7 @@ impl Manager {
                     ifindex,
                     mac: link.mac,
                     hostname: self.hostname.clone(),
-                    previous: self.store.last_lease(&act.profile.id),
+                    known: self.store.cache(&act.profile.id).and_then(|c| c.lease.clone()),
                 };
                 let (tx, generation) = (self.tx.clone(), act.generation);
                 act.tasks.push(tokio::spawn(dhcp::run(cfg, move |event| {
@@ -1006,6 +1027,19 @@ impl Manager {
             w.next_scan = None;
             w.next_signal = Some(Instant::now() + SIGNAL_POLL);
         }
+        let mut phases = Vec::new();
+        for (i, (phase, at)) in act.marks.iter().enumerate() {
+            let end = act.marks.get(i + 1).map(|m| m.1).unwrap_or_else(Instant::now);
+            phases.push(format!("{} {}", format!("{phase:?}").to_lowercase(), (end - *at).as_millis()));
+        }
+        log::info!("{}: connected to {id} in {} ms ({})", link.name, act.started.elapsed().as_millis(), phases.join(", "));
+        if let Some(freq) = act.bss.as_ref().map(|b| b.freq) {
+            self.store.update_cache(&id, |c| {
+                c.freqs.retain(|&f| f != freq);
+                c.freqs.insert(0, freq);
+                c.freqs.truncate(3);
+            });
+        }
         self.failures.remove(&id);
         self.set_phase(ifindex, Phase::Connected, None);
         reply_all(waiters, &Ok(()));
@@ -1069,7 +1103,9 @@ impl Manager {
     // ----- Wi-Fi -----
 
     /// Scans now, or joins a scan already running. `waiter` gets the result.
-    async fn scan(&mut self, ifindex: u32, waiter: Option<Waiter>) {
+    /// A non-empty `freqs` scans only those channels: a quick scan, which
+    /// takes tens of milliseconds where a full one takes seconds.
+    async fn scan(&mut self, ifindex: u32, waiter: Option<Waiter>, freqs: &[u32]) {
         if !self.wifi_enabled {
             if let Some(w) = waiter {
                 let _ = w.tx.send(Err(Error::NotSupported { reason: "Wi-Fi is disabled".into() }));
@@ -1097,7 +1133,7 @@ impl Manager {
         }
         let Some(nl) = self.nl.as_mut() else { return };
         let refs: Vec<&[u8]> = hidden.iter().map(Vec::as_slice).collect();
-        match nl.trigger_scan(ifindex, &refs).await {
+        match nl.trigger_scan(ifindex, &refs, freqs).await {
             Ok(()) => {}
             // Someone else's scan is running; its results will do.
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
@@ -1111,6 +1147,25 @@ impl Manager {
         }
         let w = self.links.get_mut(&ifindex).unwrap().wifi.as_mut().unwrap();
         w.scanning = true;
+        w.quick = !freqs.is_empty();
+        if w.quick {
+            log::debug!("quick scan on {freqs:?} MHz");
+        }
+    }
+
+    /// Channels the autoconnect candidates on a link were last joined on.
+    fn known_freqs(&self, ifindex: u32) -> Vec<u32> {
+        let Some(link) = self.links.get(&ifindex) else { return vec![] };
+        let mut freqs: Vec<u32> = self
+            .store
+            .list()
+            .filter(|p| p.kind == DeviceKind::Wifi && p.autoconnect && p.matches_interface(&link.name) && !self.blocked(&p.id))
+            .filter_map(|p| self.store.cache(&p.id))
+            .flat_map(|c| c.freqs.iter().copied())
+            .collect();
+        freqs.sort_unstable();
+        freqs.dedup();
+        freqs
     }
 
     async fn periodic_scan(&mut self, ifindex: u32) {
@@ -1121,7 +1176,9 @@ impl Manager {
         let w = l.wifi.as_mut().unwrap();
         w.next_scan = Some(Instant::now() + w.backoff);
         w.backoff = (w.backoff * 2).min(SCAN_BACKOFF_MAX);
-        self.scan(ifindex, None).await;
+        let quick = std::mem::take(&mut w.prefer_quick);
+        let freqs = if quick { self.known_freqs(ifindex) } else { vec![] };
+        self.scan(ifindex, None, &freqs).await;
     }
 
     async fn refresh_scan(&mut self, ifindex: u32) {
@@ -1144,18 +1201,28 @@ impl Manager {
         let Some(link) = self.links.get_mut(&ifindex) else { return };
         let Some(w) = link.wifi.as_mut() else { return };
         w.scanning = false;
+        let quick = std::mem::take(&mut w.quick);
         let r = if ok { Ok(()) } else { Err(Error::Busy) };
         reply_all(std::mem::take(&mut w.scan_waiters), &r);
-        match link.act.as_ref().map(|a| a.phase) {
-            Some(Phase::Scanning) => {
-                if ok {
+        match link.act.as_ref().map(|a| (a.phase, a.profile.ssid.clone().unwrap_or_default())) {
+            Some((Phase::Scanning, ssid)) => {
+                if ok && quick && self.best_bss(ifindex, &ssid).is_none() {
+                    log::debug!("{ssid} not on its usual channels; scanning them all");
+                    self.scan(ifindex, None, &[]).await;
+                } else if ok {
                     self.associate(ifindex).await;
                 } else {
                     // Aborted, usually by another scan; try once more.
-                    self.scan(ifindex, None).await;
+                    self.scan(ifindex, None, &[]).await;
                 }
             }
-            None if ok => self.autoconnect_wifi(ifindex).await,
+            None if ok => {
+                self.autoconnect_wifi(ifindex).await;
+                let idle = self.links.get(&ifindex).is_some_and(|l| l.act.is_none());
+                if quick && idle {
+                    self.scan(ifindex, None, &[]).await;
+                }
+            }
             _ => {}
         }
     }
@@ -1288,6 +1355,7 @@ impl Manager {
                         if let Some(w) = self.links.get_mut(&ifindex).and_then(|l| l.wifi.as_mut()) {
                             w.backoff = SCAN_BACKOFF_MIN;
                             w.next_scan = Some(Instant::now());
+                            w.prefer_quick = true;
                         }
                     }
                 }
@@ -1348,12 +1416,10 @@ impl Manager {
                 let p = &act.profile.ipv4;
                 let dns = if p.dns.is_empty() { lease.dns.clone() } else { p.dns.iter().filter_map(|d| d.parse().ok()).collect() };
                 let domains = if p.domains.is_empty() { lease.domain.clone().into_iter().collect() } else { p.domains.clone() };
-                let id = act.profile.id.clone();
                 let r = self.apply_ip(ifindex, &[(lease.addr, lease.prefix)], Some(lease.lease_secs), lease.router, dns, domains, metric).await;
                 if let Err(e) = r {
                     return self.fail(ifindex, e).await;
                 }
-                self.store.remember_lease(&id, lease.addr);
                 if let Some(act) = self.links.get_mut(&ifindex).and_then(|l| l.act.as_mut()) {
                     act.lease = Some((lease, Instant::now()));
                 }
@@ -1371,6 +1437,10 @@ impl Manager {
                 }
                 // The DHCP task keeps trying; wait for it without a deadline.
                 self.set_phase(ifindex, Phase::Configuring, None);
+            }
+            dhcp::Event::Learned(saved) => {
+                let id = act.profile.id.clone();
+                self.store.update_cache(&id, |c| c.lease = Some(saved));
             }
         }
     }

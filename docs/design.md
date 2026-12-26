@@ -22,7 +22,10 @@ In scope today:
   WPA2 on its own after a WPA3 failure.
 - `wifictl wait-online` and `wifid-wait-online.service` for
   `network-online.target`.
-- Profiles stored as TOML, one file per network, readable only by root.
+- Profiles stored as TOML, one file per network, readable only by root,
+  with passphrases encrypted at rest (see below).
+- Fast rejoin of known networks: quick scans of remembered channels and
+  macOS-style network recognition for DHCP (see below).
 - A Varlink API that both `wifictl` and the future GUI use.
 
 Planned, in rough order: WPA3 on SoftMAC (mac80211) drivers such as
@@ -73,6 +76,48 @@ hotspot mode. Use systemd-networkd or dedicated tools for those.
   priorities. `WIFID_LOG=debug` turns on debug output.
 - The unit runs with only `CAP_NET_ADMIN` and `CAP_NET_RAW` and a strict
   sandbox (`systemd-analyze security` exposure 3.1).
+
+## Passphrases are encrypted at rest
+
+wifid holds one random 256-bit key and seals each passphrase with
+AES-256-GCM, bound to its profile id, so a profile file reveals nothing
+and cannot be moved to another profile. The key is stored only as a
+systemd credential, `/var/lib/wifid/secrets.cred`: wifid asks systemd's
+credential service (`io.systemd.Credentials`, systemd 257 or later) to
+encrypt it on first start and to decrypt it at each start, over Varlink.
+systemd binds it to the machine's host key and, where there is one, the
+TPM. wifid needs no TPM access and its sandbox is unchanged.
+
+Without the credential service, wifid stores passphrases as root-only
+plaintext, as NetworkManager and iwd do, and says so in the log. Existing
+plaintext profiles are encrypted the next time wifid starts with the
+service available. If the key cannot be decrypted, for example after the
+TPM was cleared, the sealed passphrases stay in their files and wifid asks
+for each one again.
+
+## Rejoining known networks quickly
+
+wifid remembers, per network, the channels it last joined it on and its
+last lease, including the router's hardware address (`cache.toml`).
+
+- **Quick scan.** The first scan after start-up, wake, or losing a
+  connection covers only the remembered channels, which takes tens of
+  milliseconds where a full scan takes seconds. A full scan follows only
+  if no known network is found.
+- **Network recognition (DNAv4, RFC 4436), as macOS does.** When the
+  cached lease still has time left, wifid sends a unicast ARP to the
+  remembered router while asking the DHCP server to confirm the address
+  (INIT-REBOOT). If the router answers from the same hardware address, the
+  cached lease is used at once; DHCP confirms it, or replaces it if the
+  server refuses. If no server answers, the lease is kept until it
+  expires, as RFC 2131 allows.
+- **Prompt retransmission.** DHCP retries after one second, then backs
+  off, rather than waiting the RFC's four seconds after a first packet
+  that a just-opened Wi-Fi link often drops.
+
+The log records each connection's time and its phases, for example
+`wlan0: connected to home in 640 ms (scanning 60, associating 450,
+handshake 5, configuring 125)`.
 
 ## Waiting for the network at boot
 
@@ -150,5 +195,6 @@ builds with Zig 0.17.1 and has been run against the daemon.
 | --- | --- |
 | `/etc/wifid/wifid.toml` | daemon settings: `admin_group`, `managed`, `unmanaged`, `send_hostname` |
 | `/var/lib/wifid/profiles/*.toml` | one profile per file, mode 0600 |
-| `/var/lib/wifid/leases.toml` | last DHCP address per profile |
+| `/var/lib/wifid/secrets.cred` | the passphrase key, as a systemd credential |
+| `/var/lib/wifid/cache.toml` | per network: last channels and lease |
 | `/run/wifid/io.wifid` | the Varlink socket |

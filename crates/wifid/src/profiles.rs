@@ -1,9 +1,12 @@
-//! Connection profiles, one TOML file each under <state>/profiles. Files
-//! hold the passphrase, so they and their directory are private to root.
+//! Connection profiles, one TOML file each under <state>/profiles, and a
+//! cache of what wifid learned about each network to rejoin it quickly.
+//! Passphrases are sealed by the vault (see secrets.rs); the files and
+//! their directory are private to root either way.
 
 use crate::log;
+use crate::secrets::Vault;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -19,8 +22,12 @@ pub struct Stored {
     pub ssid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<Security>,
+    /// The passphrase in memory. On disk only when the vault cannot encrypt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<String>,
+    /// The passphrase as sealed by the vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default = "yes")]
@@ -68,7 +75,7 @@ impl Stored {
             gateway: self.ipv4.gateway.clone(),
             dns: self.ipv4.dns.clone(),
             domains: self.ipv4.domains.clone(),
-            has_secret: self.passphrase.is_some(),
+            has_secret: self.passphrase.is_some() || self.secret.is_some(),
         }
     }
 
@@ -80,6 +87,7 @@ impl Stored {
             ssid: None,
             security: None,
             passphrase: None,
+            secret: None,
             hidden: false,
             autoconnect: true,
             priority: -1000,
@@ -165,42 +173,84 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// What wifid remembers about a network between connections.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetCache {
+    /// Channels the network was last joined on, most recent first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub freqs: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<crate::dhcp::Saved>,
+}
+
 pub struct Store {
     dir: PathBuf,
-    leases_path: PathBuf,
+    cache_path: PathBuf,
+    vault: Vault,
     profiles: BTreeMap<String, Stored>,
-    /// Last DHCP address per profile, for INIT-REBOOT.
-    leases: HashMap<String, Ipv4Addr>,
+    cache: BTreeMap<String, NetCache>,
 }
 
 impl Store {
-    pub fn load(state_dir: &Path) -> io::Result<Store> {
+    pub fn load(state_dir: &Path, vault: Vault) -> io::Result<Store> {
         let dir = state_dir.join("profiles");
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let mut profiles = BTreeMap::new();
+        let mut migrate = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.extension().is_none_or(|e| e != "toml") {
                 continue;
             }
-            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| toml::from_str::<Stored>(&s).map_err(|e| e.to_string())) {
-                Ok(p) => match validate(&p) {
-                    Ok(()) => drop(profiles.insert(p.id.clone(), p)),
-                    Err(e) => log::error!("{}: {e}", path.display()),
-                },
-                Err(e) => log::error!("{}: {e}", path.display()),
+            let parsed = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| toml::from_str::<Stored>(&s).map_err(|e| e.to_string()));
+            let mut p = match parsed.and_then(|p| validate(&p).map(|()| p).map_err(|e| e.to_string())) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::error!("{}: {e}", path.display());
+                    continue;
+                }
+            };
+            if let Some(sealed) = &p.secret {
+                p.passphrase = vault.open_secret(&p.id, sealed);
+                if p.passphrase.is_none() {
+                    // Kept as is: it may open again once the key is back.
+                    log::error!("{}: cannot decrypt the passphrase; it will be asked for again", path.display());
+                }
+            } else if p.passphrase.is_some() && vault.encrypting() {
+                migrate.push(p.id.clone());
+            }
+            profiles.insert(p.id.clone(), p);
+        }
+        let cache_path = state_dir.join("cache.toml");
+        let cache = std::fs::read_to_string(&cache_path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        log::info!("loaded {} profiles from {}", profiles.len(), dir.display());
+        let mut store = Store { dir, cache_path, vault, profiles, cache };
+        for id in migrate {
+            match store.write(&id) {
+                Ok(()) => log::info!("encrypted the stored passphrase of {id}"),
+                Err(e) => log::warn!("encrypting the passphrase of {id}: {e}"),
             }
         }
-        let leases_path = state_dir.join("leases.toml");
-        let leases = std::fs::read_to_string(&leases_path)
-            .ok()
-            .and_then(|s| toml::from_str::<HashMap<String, String>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(k, v)| Some((k, v.parse().ok()?)))
-            .collect();
-        log::info!("loaded {} profiles from {}", profiles.len(), dir.display());
-        Ok(Store { dir, leases_path, profiles, leases })
+        Ok(store)
+    }
+
+    /// Writes a profile to disk, sealing its passphrase when the vault can.
+    fn write(&mut self, id: &str) -> io::Result<()> {
+        let p = self.profiles.get_mut(id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let mut disk = p.clone();
+        if let Some(pass) = &p.passphrase {
+            match self.vault.seal(id, pass) {
+                Some(sealed) => {
+                    disk.passphrase = None;
+                    disk.secret = Some(sealed);
+                }
+                None => disk.secret = None,
+            }
+        }
+        p.secret = disk.secret.clone();
+        let text = toml::to_string(&disk).map_err(io::Error::other)?;
+        write_private(&self.dir.join(file_name(id)), text.as_bytes())
     }
 
     pub fn list(&self) -> impl Iterator<Item = &Stored> {
@@ -217,13 +267,16 @@ impl Store {
 
     /// Creates or replaces a profile. A None passphrase keeps the stored one.
     pub fn save(&mut self, p: &Profile, passphrase: Option<String>) -> Result<(), Error> {
-        let passphrase = passphrase.or_else(|| self.profiles.get(&p.id).and_then(|old| old.passphrase.clone()));
+        let old = self.profiles.get(&p.id);
+        let secret = if passphrase.is_some() { None } else { old.and_then(|o| o.secret.clone()) };
+        let passphrase = passphrase.or_else(|| old.and_then(|o| o.passphrase.clone()));
         let s = Stored {
             id: p.id.clone(),
             kind: p.kind,
             ssid: p.ssid.clone(),
             security: p.security,
             passphrase,
+            secret,
             hidden: p.hidden,
             autoconnect: p.autoconnect,
             priority: p.priority,
@@ -237,10 +290,15 @@ impl Store {
             },
         };
         validate(&s)?;
-        let text = toml::to_string(&s).map_err(|e| Error::ConnectionFailed { reason: e.to_string() })?;
-        write_private(&self.dir.join(file_name(&s.id)), text.as_bytes())
-            .map_err(|e| Error::ConnectionFailed { reason: format!("saving profile: {e}") })?;
-        self.profiles.insert(s.id.clone(), s);
+        let id = s.id.clone();
+        let previous = self.profiles.insert(id.clone(), s);
+        if let Err(e) = self.write(&id) {
+            match previous {
+                Some(prev) => drop(self.profiles.insert(id, prev)),
+                None => drop(self.profiles.remove(&id)),
+            }
+            return Err(Error::ConnectionFailed { reason: format!("saving profile: {e}") });
+        }
         Ok(())
     }
 
@@ -251,26 +309,29 @@ impl Store {
         if let Err(e) = std::fs::remove_file(self.dir.join(file_name(id))) {
             log::warn!("removing profile {id}: {e}");
         }
-        if self.leases.remove(id).is_some() {
-            self.write_leases();
+        if self.cache.remove(id).is_some() {
+            self.write_cache();
         }
         Ok(())
     }
 
-    pub fn last_lease(&self, id: &str) -> Option<Ipv4Addr> {
-        self.leases.get(id).copied()
+    pub fn cache(&self, id: &str) -> Option<&NetCache> {
+        self.cache.get(id)
     }
 
-    pub fn remember_lease(&mut self, id: &str, addr: Ipv4Addr) {
-        if self.leases.insert(id.to_string(), addr) != Some(addr) {
-            self.write_leases();
+    /// Changes what is cached for a network, writing it out if it changed.
+    pub fn update_cache(&mut self, id: &str, f: impl FnOnce(&mut NetCache)) {
+        let entry = self.cache.entry(id.to_string()).or_default();
+        let before = entry.clone();
+        f(entry);
+        if *entry != before {
+            self.write_cache();
         }
     }
 
-    fn write_leases(&self) {
-        let map: BTreeMap<_, _> = self.leases.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
-        if let Err(e) = toml::to_string(&map).map_err(io::Error::other).and_then(|t| write_private(&self.leases_path, t.as_bytes())) {
-            log::warn!("saving leases: {e}");
+    fn write_cache(&self) {
+        if let Err(e) = toml::to_string(&self.cache).map_err(io::Error::other).and_then(|t| write_private(&self.cache_path, t.as_bytes())) {
+            log::warn!("saving {}: {e}", self.cache_path.display());
         }
     }
 }
@@ -298,35 +359,73 @@ mod tests {
         }
     }
 
-    #[test]
-    fn saves_reloads_and_keeps_secret_private() {
-        let dir = std::env::temp_dir().join(format!("wifid-test-{}", std::process::id()));
+    use crate::secrets::test_vault;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wifid-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::load(&dir).unwrap();
+        dir
+    }
+
+    fn profile_file(dir: &Path) -> PathBuf {
+        let files: Vec<_> = std::fs::read_dir(dir.join("profiles")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        files[0].clone()
+    }
+
+    #[test]
+    fn saves_reloads_and_never_writes_the_passphrase() {
+        let dir = tempdir("seal");
+        let mut store = Store::load(&dir, test_vault(1)).unwrap();
         store.save(&wifi("../evil", "Café"), Some("hunter2hunter2".into())).unwrap();
         // Saving again without a passphrase keeps the old one.
         let mut p = wifi("../evil", "Café");
         p.priority = 5;
         store.save(&p, None).unwrap();
-        store.remember_lease("../evil", Ipv4Addr::new(10, 1, 2, 3));
+        store.update_cache("../evil", |c| c.freqs = vec![5785]);
 
-        let files: Vec<_> = std::fs::read_dir(dir.join("profiles")).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(files, vec![std::ffi::OsString::from("%2E.%2Fevil.toml")]);
-        let meta = std::fs::metadata(dir.join("profiles").join(&files[0])).unwrap();
+        let path = profile_file(&dir);
+        assert_eq!(path.file_name().unwrap(), "%2E.%2Fevil.toml");
+        let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hunter2") && text.contains("secret = \"v1:"), "{text}");
 
-        let store = Store::load(&dir).unwrap();
+        let store = Store::load(&dir, test_vault(1)).unwrap();
         let s = store.find_wifi("Café").unwrap();
         assert_eq!((s.priority, s.passphrase.as_deref()), (5, Some("hunter2hunter2")));
         assert!(s.public().has_secret);
-        assert_eq!(store.last_lease("../evil"), Some(Ipv4Addr::new(10, 1, 2, 3)));
+        assert_eq!(store.cache("../evil").unwrap().freqs, vec![5785]);
+
+        // With the wrong key the passphrase is unknown but not lost.
+        let mut store = Store::load(&dir, test_vault(2)).unwrap();
+        let s = store.find_wifi("Café").unwrap();
+        assert!(s.passphrase.is_none() && s.public().has_secret);
+        p.priority = 6;
+        store.save(&p, None).unwrap();
+        let store = Store::load(&dir, test_vault(1)).unwrap();
+        assert_eq!(store.find_wifi("Café").unwrap().passphrase.as_deref(), Some("hunter2hunter2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn encrypts_plaintext_profiles_on_load() {
+        let dir = tempdir("migrate");
+        let mut store = Store::load(&dir, Vault::plaintext()).unwrap();
+        store.save(&wifi("home", "home"), Some("hunter2hunter2".into())).unwrap();
+        assert!(std::fs::read_to_string(profile_file(&dir)).unwrap().contains("passphrase = \"hunter2hunter2\""));
+
+        let store = Store::load(&dir, test_vault(1)).unwrap();
+        assert_eq!(store.get("home").unwrap().passphrase.as_deref(), Some("hunter2hunter2"));
+        let text = std::fs::read_to_string(profile_file(&dir)).unwrap();
+        assert!(!text.contains("hunter2") && text.contains("secret"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn rejects_bad_input() {
-        let dir = std::env::temp_dir().join(format!("wifid-test-bad-{}", std::process::id()));
-        let mut store = Store::load(&dir).unwrap();
+        let dir = tempdir("bad");
+        let mut store = Store::load(&dir, test_vault(1)).unwrap();
         assert!(matches!(store.save(&wifi("a", "x"), Some("short".into())), Err(Error::InvalidArgument { .. })));
         let mut p = wifi("b", "x");
         p.ipv4_method = Ipv4Method::Static;

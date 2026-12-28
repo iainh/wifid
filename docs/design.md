@@ -245,6 +245,10 @@ builds with Zig 0.17.1 and has been run against the daemon.
 
 ## Files
 
+wifid uses `basic-toml` for settings, profiles, and the network cache.
+In double-quoted strings, use `\u00HH` instead of `\xHH` and `\u001B`
+instead of `\e`. The parser doesn't support these TOML 1.1 short escapes.
+
 | Path | Contents |
 | --- | --- |
 | `/etc/wifid/wifid.toml` | daemon settings: `admin_group`, `managed`, `unmanaged`, `send_hostname` |

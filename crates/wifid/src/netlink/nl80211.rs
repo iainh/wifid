@@ -310,8 +310,8 @@ impl Nl80211 {
         self.sock.request(connect_msg(self.family, ifindex, c)).await.map(drop)
     }
 
-    /// Leaves the current network. Returns false when there was none, in
-    /// which case the kernel sends no Disconnect event.
+    /// True means the kernel acknowledged the request. It may have had
+    /// nothing to disconnect, in which case no Disconnect event follows.
     pub async fn disconnect(&mut self, ifindex: u32) -> io::Result<bool> {
         let mut m = self.msg(CMD_DISCONNECT, 0);
         m.u32(ATTR_IFINDEX, ifindex).u16(ATTR_REASON_CODE, 3 /* deauth: leaving */);

@@ -145,7 +145,7 @@ struct WifiLink {
     next_scan: Option<Instant>,
     backoff: Duration,
     next_signal: Option<Instant>,
-    /// Disconnect events we caused and should not treat as failures.
+    /// Possible local disconnect events from before the next association.
     own_disconnects: u32,
     /// The driver can run WPA3's SAE itself.
     sae_offload: bool,
@@ -566,7 +566,16 @@ impl Manager {
                 w.next_signal = Some(now + SIGNAL_POLL);
                 let bssid = l.act.as_ref().and_then(|a| a.bss.as_ref()).map(|b| b.bssid);
                 if let (Some(nl), Some(bssid)) = (self.nl.as_mut(), bssid) {
-                    let sig = nl.station_signal(ifindex, bssid).await.ok().flatten();
+                    let station = nl.station_signal(ifindex, bssid).await;
+                    // A failed station query alone can mean a roam or a driver
+                    // without signal reporting. Check cfg80211's current BSS
+                    // before treating it as a missed disconnect.
+                    if station.is_err() && let Ok(entries) = nl.scan_results(ifindex).await
+                        && !entries.iter().any(|b| b.associated) {
+                        self.wifi_lost(ifindex, "no longer associated".into()).await;
+                        continue;
+                    }
+                    let sig = station.ok().flatten();
                     if let Some(act) = self.links.get_mut(&ifindex).and_then(|l| l.act.as_mut())
                         && act.signal_dbm != sig {
                             act.signal_dbm = sig;
@@ -980,6 +989,9 @@ impl Manager {
                 w.prefer_quick = true;
                 if link.act.is_none() {
                     w.next_scan = Some(Instant::now());
+                } else if w.next_signal.is_some() {
+                    // Give queued link events a chance to arrive after wake.
+                    w.next_signal = Some(Instant::now() + Duration::from_secs(1));
                 }
             }
             link.retry_at = link.retry_at.map(|_| Instant::now());
@@ -1349,7 +1361,8 @@ impl Manager {
             nl80211::Event::ScanDone(ifindex) => self.scan_finished(ifindex, true).await,
             nl80211::Event::ScanAborted(ifindex) => self.scan_finished(ifindex, false).await,
             nl80211::Event::Connect { ifindex, bssid, status } => {
-                let Some(act) = self.links.get_mut(&ifindex).and_then(|l| l.act.as_mut()) else { return };
+                let Some(link) = self.links.get_mut(&ifindex) else { return };
+                let Some(act) = link.act.as_mut() else { return };
                 if act.phase != Phase::Associating {
                     return;
                 }
@@ -1361,6 +1374,12 @@ impl Manager {
                 if status != 0 {
                     let reason = if status == u16::MAX { "association timed out".to_string() } else { format!("association rejected (status {status})") };
                     return self.fail(ifindex, Error::ConnectionFailed { reason }).await;
+                }
+                // cfg80211 can acknowledge a disconnect after a failed join
+                // without sending an event. The new association ends any
+                // outstanding suppression from the previous one.
+                if let Some(w) = link.wifi.as_mut() {
+                    w.own_disconnects = 0;
                 }
                 if let (Some(b), Some(bss)) = (bssid, act.bss.as_mut()) {
                     bss.bssid = b;
@@ -1407,26 +1426,25 @@ impl Manager {
                     }
                     Phase::Configuring | Phase::Connected => {
                         let why = if by_ap { format!("disconnected by the access point (reason {reason})") } else { "connection lost".into() };
-                        // Already disassociated: no need to tell the kernel.
-                        self.teardown_without_radio(ifindex, why.clone()).await;
-                        self.set_state(ifindex, DeviceState::Disconnected, Some(why));
-                        if let Some(w) = self.links.get_mut(&ifindex).and_then(|l| l.wifi.as_mut()) {
-                            w.backoff = SCAN_BACKOFF_MIN;
-                            w.next_scan = Some(Instant::now());
-                            w.prefer_quick = true;
-                        }
+                        self.wifi_lost(ifindex, why).await;
                     }
                 }
             }
         }
     }
 
-    async fn teardown_without_radio(&mut self, ifindex: u32, why: String) {
+    async fn wifi_lost(&mut self, ifindex: u32, why: String) {
         // Marking the phase Scanning makes teardown skip the nl80211 disconnect.
         if let Some(act) = self.links.get_mut(&ifindex).and_then(|l| l.act.as_mut()) {
             act.phase = Phase::Scanning;
         }
-        self.teardown(ifindex, Err(Error::ConnectionFailed { reason: why })).await;
+        self.teardown(ifindex, Err(Error::ConnectionFailed { reason: why.clone() })).await;
+        self.set_state(ifindex, DeviceState::Disconnected, Some(why));
+        if let Some(w) = self.links.get_mut(&ifindex).and_then(|l| l.wifi.as_mut()) {
+            w.backoff = SCAN_BACKOFF_MIN;
+            w.next_scan = Some(Instant::now());
+            w.prefer_quick = true;
+        }
     }
 
     async fn supplicant_event(&mut self, ifindex: u32, e: SupplicantEvent) {
@@ -1615,6 +1633,57 @@ fn spawn_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_join_does_not_hide_disconnect_after_retry() {
+        // No radio, addresses or DHCP: feed the manager the events from a
+        // failed offloaded join, a successful retry and a local suspend.
+        let dir = std::env::temp_dir().join(format!("wifid-test-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::load(&dir, crate::secrets::Vault::plaintext()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let mut m = Manager {
+            cfg: Config::default(), rtnl: Rtnl::open().unwrap(), nl: None, store,
+            links: BTreeMap::new(), wifi_enabled: true, tx: mpsc::unbounded_channel().0,
+            state: watch::channel(Arc::new(State::default())).0, dirty: false, generation: 0,
+            hostname: None, failures: HashMap::new(), watchdog: None,
+        };
+        let ifindex = 42;
+        m.links.insert(ifindex, Link {
+            ifindex, name: "test0".into(), mac: [0; 6], kind: DeviceKind::Wifi, flags: 0,
+            state: DeviceState::Disconnected, reason: None, autoconnect: true, act: None, retry_at: None,
+            wifi: Some(WifiLink {
+                scanning: false, scan_waiters: vec![], bss: vec![], next_scan: None,
+                backoff: SCAN_BACKOFF_MIN, next_signal: None, own_disconnects: 0,
+                sae_offload: true, prefer_quick: false, quick: false,
+            }),
+        });
+        for status in [16, 0] {
+            let mut profile = Stored::default_wired();
+            profile.id = "test".into();
+            profile.kind = DeviceKind::Wifi;
+            profile.ssid = Some("test".into());
+            profile.ipv4.method = Ipv4Method::Disabled;
+            m.activate(ifindex, profile, None, false, None).await;
+            m.set_phase(ifindex, Phase::Associating, None);
+            let act = m.links.get_mut(&ifindex).unwrap().act.as_mut().unwrap();
+            act.offload = true;
+            act.rsn = Some(Rsn { ie: vec![], group: 0, pairwise: 0, akm: 0, mfp: true });
+            m.wifi_event(nl80211::Event::Connect { ifindex, bssid: None, status }).await;
+            if status != 0 {
+                assert_eq!(m.links[&ifindex].state, DeviceState::Failed);
+                // cfg80211 acknowledged teardown without emitting an event.
+                m.links.get_mut(&ifindex).unwrap().wifi.as_mut().unwrap().own_disconnects = 1;
+            }
+        }
+        m.wifi_event(nl80211::Event::PortAuthorized(ifindex)).await;
+        assert_eq!(m.links[&ifindex].state, DeviceState::Connected);
+        m.wifi_event(nl80211::Event::Disconnect { ifindex, reason: 3, by_ap: false }).await;
+        m.resumed().await;
+        let link = &m.links[&ifindex];
+        assert_eq!(link.state, DeviceState::Disconnected);
+        assert!(link.wifi.as_ref().unwrap().next_scan.is_some_and(|at| at <= Instant::now()));
+    }
 
     #[test]
     fn command_debug_never_shows_passphrases() {

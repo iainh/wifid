@@ -145,6 +145,9 @@ trusting them:
 
 - Scan backoff resets, and the next scan covers the remembered channels
   first.
+- Connected Wi-Fi links get a signal check one second after wake. If a
+  station query fails, wifid checks the kernel's association list without
+  starting a scan. It reconnects if the kernel reports no association.
 - A lease that expired while asleep is dropped.
 - DHCP restarts on each connected link with network recognition: on the
   same network the address comes back after one ARP round trip; on a
